@@ -1,0 +1,414 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cedar2025/xboard-node/internal/config"
+)
+
+func TestIsXrayLogLine(t *testing.T) {
+	valid := []string{
+		"2026/12/15 22:00:00.123456 [Warning] core: Xray 26.11.9 started",
+		"2026/12/15 22:00:01 from 1.2.3.4:12345 accepted tcp:example.com:443 [direct]",
+		"2026/01/01 00:00:00 [Error] something failed",
+	}
+	for _, line := range valid {
+		if !isXrayLogLine(line) {
+			t.Errorf("isXrayLogLine(%q) = false, want true", line)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"22:00:00.123 INFO [core] xray started",
+		"22:00:00.123 INFO [vless:443] users updated: +1 -0",
+		"Dec 15 22:00:00 host xboard-node[123]: hello",
+	}
+	for _, line := range invalid {
+		if isXrayLogLine(line) {
+			t.Errorf("isXrayLogLine(%q) = true, want false", line)
+		}
+	}
+}
+
+func TestWriteRootConfigPreservesTopLevelSharedSettings(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+
+	root := &config.RootConfig{
+		Config: config.Config{
+			HealthPort: 65530,
+			Kernel: config.KernelConfig{
+				Type:           "xray",
+				LogLevel:       "warn",
+				GeoDataDir:     "/var/lib/xboard-node/geo",
+				CustomConfig:   "/etc/xboard-node/custom.json",
+				CustomRoute:    []map[string]any{{"type": "field", "outboundTag": "block"}},
+				CustomOutbound: []map[string]any{{"tag": "extra", "protocol": "blackhole"}},
+			},
+		},
+		Instances: []config.Config{
+			{
+				InstanceID: "panel-machine-1-abc123",
+				Panel:      config.PanelConfig{URL: "https://panel.example.com"},
+				Machine:    &config.MachineConfig{MachineID: 1, TokenEnv: "MACHINE_TOKEN"},
+				Kernel:     config.KernelConfig{Type: "xray", ConfigDir: "/etc/xboard-node/instances/1"},
+			},
+		},
+	}
+
+	if err := writeRootConfig(cfgPath, root); err != nil {
+		t.Fatalf("writeRootConfig() error = %v", err)
+	}
+
+	loaded, err := loadWritableRootConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadWritableRootConfig() error = %v", err)
+	}
+	if loaded.Config.HealthPort != 65530 {
+		t.Fatalf("HealthPort = %d, want 65530", loaded.Config.HealthPort)
+	}
+	if loaded.Config.Kernel.GeoDataDir != "/var/lib/xboard-node/geo" {
+		t.Fatalf("GeoDataDir = %q, want /var/lib/xboard-node/geo", loaded.Config.Kernel.GeoDataDir)
+	}
+	if loaded.Config.Kernel.CustomConfig != "/etc/xboard-node/custom.json" {
+		t.Fatalf("CustomConfig = %q, want /etc/xboard-node/custom.json", loaded.Config.Kernel.CustomConfig)
+	}
+	if len(loaded.Config.Kernel.CustomRoute) != 1 || len(loaded.Config.Kernel.CustomOutbound) != 1 {
+		t.Fatalf("expected custom_route and custom_outbound preserved, got route=%v out=%v",
+			loaded.Config.Kernel.CustomRoute, loaded.Config.Kernel.CustomOutbound)
+	}
+}
+
+func TestIsSafeCustomCleanupPath(t *testing.T) {
+	if isSafeCustomCleanupPath("/") || isSafeCustomCleanupPath("/var/log") || isSafeCustomCleanupPath("/etc/xboard-node/sub") {
+		t.Fatal("unsafe or default root path should be rejected")
+	}
+	if !isSafeCustomCleanupPath("/opt/xboard-node-data") {
+		t.Fatal("expected /opt/xboard-node-data to be accepted")
+	}
+	if isSafeCustomCleanupPath("/opt/other-app") {
+		t.Fatal("expected path without xboard-node marker to be rejected")
+	}
+}
+
+func TestRunRejectsRemovedCommands(t *testing.T) {
+	for _, cmd := range []string{"list", "bind", "bind-node", "bind-machine", "service", "logs", "start", "stop"} {
+		if err := run([]string{cmd}); err == nil {
+			t.Errorf("expected removed command %q to return error", cmd)
+		}
+	}
+	if err := run([]string{"help"}); err != nil {
+		t.Errorf("help command returned error: %v", err)
+	}
+	if err := run([]string{"version"}); err != nil {
+		t.Errorf("version command returned error: %v", err)
+	}
+}
+
+func TestMigrateLegacyKernelConfigPreservesCommentsIDsAndModes(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+
+	raw := `# Top-level comment should survive migration
+health_port: 65530
+ws:
+  backoff_max: 120
+instances:
+  - id: custom-node-1
+    panel:
+      url: https://panel.example.com
+      token_env: INSTANCE_NODE_API_KEY
+      node_id: 1
+    kernel:
+      type: singbox # legacy default
+      config_dir: /etc/xboard-node/instances/custom-node-1
+    log:
+      level: info
+      output: stdout
+  - id: custom-machine-2
+    panel:
+      url: https://panel.example.com
+    machine:
+      machine_id: 2
+      token_env: INSTANCE_MACHINE_TOKEN
+    node:
+      track_interval: 15
+    kernel:
+      type: auto
+      config_dir: /etc/xboard-node/instances/custom-machine-2
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	bak, err := migrateLegacyKernelConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("migrateLegacyKernelConfig() error = %v", err)
+	}
+	if bak == "" {
+		t.Fatal("expected backup file to be created on migration")
+	}
+	defer os.Remove(bak)
+
+	updatedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read migrated config: %v", err)
+	}
+	updated := string(updatedBytes)
+	if !strings.Contains(updated, "# Top-level comment should survive migration") {
+		t.Errorf("expected top-level comment preserved, got:\n%s", updated)
+	}
+	if !strings.Contains(updated, "id: custom-node-1") || !strings.Contains(updated, "id: custom-machine-2") {
+		t.Errorf("expected instance IDs preserved, got:\n%s", updated)
+	}
+	if !strings.Contains(updated, "backoff_max: 120") || !strings.Contains(updated, "track_interval: 15") {
+		t.Errorf("expected ws and machine node settings preserved, got:\n%s", updated)
+	}
+	if strings.Contains(updated, "singbox") || strings.Contains(updated, "type: auto") {
+		t.Errorf("expected legacy kernel types replaced with xray, got:\n%s", updated)
+	}
+
+	// Second call must be a no-op.
+	bak2, err := migrateLegacyKernelConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("second migrateLegacyKernelConfig() error = %v", err)
+	}
+	if bak2 != "" {
+		t.Fatalf("expected second migration to be no-op, got backup %q", bak2)
+	}
+}
+
+func TestParseEnvLineAndLoadEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "credentials.env")
+	content := strings.Join([]string{
+		"# comment",
+		"PLAIN_KEY=abc123",
+		`QUOTED_KEY="has$dollar&amp"`,
+		`SINGLE_KEY='single$val'`,
+		"export EXPORTED_KEY=exported_val\r",
+		"",
+	}, "\n")
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+
+	env := loadEnvFile(envPath)
+	got := make(map[string]string)
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			got[k] = v
+		}
+	}
+	want := map[string]string{
+		"PLAIN_KEY":    "abc123",
+		"QUOTED_KEY":   "has$dollar&amp",
+		"SINGLE_KEY":   "single$val",
+		"EXPORTED_KEY": "exported_val",
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("env[%q] = %q, want %q", k, got[k], w)
+		}
+	}
+}
+
+func TestResolveHealthPortFromConfig(t *testing.T) {
+	dir := t.TempDir()
+
+	// Top-level health_port when instances don't specify one.
+	topPath := filepath.Join(dir, "top.yml")
+	if err := os.WriteFile(topPath, []byte("health_port: 65531\ninstances:\n  - panel:\n      url: https://p.example.com\n      node_id: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if port, ok := resolveHealthPortFromConfig(topPath); !ok || port != 65531 {
+		t.Fatalf("resolveHealthPortFromConfig(top) = (%d, %v), want (65531, true)", port, ok)
+	}
+
+	// Instance-level overrides top-level.
+	instPath := filepath.Join(dir, "inst.yml")
+	if err := os.WriteFile(instPath, []byte("health_port: 65531\ninstances:\n  - health_port: 65532\n    panel:\n      url: https://p.example.com\n      node_id: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if port, ok := resolveHealthPortFromConfig(instPath); !ok || port != 65532 {
+		t.Fatalf("resolveHealthPortFromConfig(inst) = (%d, %v), want (65532, true)", port, ok)
+	}
+
+	// Explicitly disabled (0).
+	disabledPath := filepath.Join(dir, "disabled.yml")
+	if err := os.WriteFile(disabledPath, []byte("health_port: 0\npanel:\n  url: https://p.example.com\n  node_id: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if port, ok := resolveHealthPortFromConfig(disabledPath); !ok || port != 0 {
+		t.Fatalf("resolveHealthPortFromConfig(disabled) = (%d, %v), want (0, true)", port, ok)
+	}
+}
+
+func TestCollectRowsFromConfigPathWithoutTokenEnv(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+	content := `instances:
+  - id: node-inst
+    panel:
+      url: https://panel.example.com
+      token_env: UNSET_NODE_TOKEN_FOR_TEST
+      node_id: 7
+    kernel:
+      type: xray
+  - id: machine-inst
+    panel:
+      url: https://panel.example.com
+    machine:
+      machine_id: 3
+      token_env: UNSET_MACHINE_TOKEN_FOR_TEST
+    kernel:
+      type: xray
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := collectRowsFromConfigPath(cfgPath)
+	if err != nil {
+		t.Fatalf("collectRowsFromConfigPath() error = %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len(rows) = %d, want 2", len(rows))
+	}
+	if rows[0].ID != "machine-inst" || rows[0].Mode != "machine" || rows[0].Target != "machine_id=3" {
+		t.Errorf("unexpected machine row: %+v", rows[0])
+	}
+	if rows[1].ID != "node-inst" || rows[1].Mode != "node" || rows[1].Target != "node_id=7" {
+		t.Errorf("unexpected node row: %+v", rows[1])
+	}
+}
+
+func TestCollectCustomCleanupPathsIncludesMultiNodeOverrides(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+	content := `instances:
+  - panel:
+      url: https://panel.example.com
+    nodes:
+      - node_id: 1
+        kernel:
+          config_dir: /opt/xboard-node-n1
+          geo_data_dir: /srv/xboard-node-geo
+        cert:
+          cert_dir: /var/xboard-node-certs
+      - node_id: 2
+        kernel:
+          config_dir: /opt/unrelated-dir
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := collectCustomCleanupPaths(cfgPath)
+	joined := strings.Join(paths, ",")
+	for _, want := range []string{"/opt/xboard-node-n1", "/srv/xboard-node-geo", "/var/xboard-node-certs"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q in custom cleanup paths, got %v", want, paths)
+		}
+	}
+	if strings.Contains(joined, "/opt/unrelated-dir") {
+		t.Errorf("did not expect unrelated dir in cleanup paths, got %v", paths)
+	}
+}
+
+func TestDiscoverLegacyNodeConfigs(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"1/config.yml",
+		"2/config.yml",
+		"backups/20260101/config.yml",
+		"instances/abc/config.yml",
+	} {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("panel:\n  url: https://p.example.com\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := discoverLegacyNodeConfigs(root)
+	if len(got) != 2 {
+		t.Fatalf("discoverLegacyNodeConfigs() = %v, want 2 legacy configs", got)
+	}
+}
+
+func TestParseUpgradeArgs(t *testing.T) {
+	if v, err := parseUpgradeArgs(nil); err != nil || v != "latest" {
+		t.Fatalf("default = (%q, %v), want (latest, nil)", v, err)
+	}
+	if v, err := parseUpgradeArgs([]string{"--version", "v1.2.3"}); err != nil || v != "v1.2.3" {
+		t.Fatalf("--version space = (%q, %v), want (v1.2.3, nil)", v, err)
+	}
+	if v, err := parseUpgradeArgs([]string{"--version=dev"}); err != nil || v != "dev" {
+		t.Fatalf("--version= = (%q, %v), want (dev, nil)", v, err)
+	}
+	if _, err := parseUpgradeArgs([]string{"--version"}); err == nil {
+		t.Fatal("expected error for missing --version value")
+	}
+	if _, err := parseUpgradeArgs([]string{"--unknown"}); err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+}
+
+func TestRunConfigInitAvoidsHealthPortConflict(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+	credPath := filepath.Join(dir, "credentials.env")
+	metaPath := filepath.Join(dir, "install-meta.json")
+
+	// First install Node mode with health_port 65530.
+	err := runConfigInit([]string{
+		"--mode", "node",
+		"--panel-url", "https://panel.example.com",
+		"--node-id", "1",
+		"--token", "tok1",
+		"--health-port", "65530",
+		"--output", cfgPath,
+		"--credentials-out", credPath,
+		"--meta", metaPath,
+		"--install-root", dir,
+	})
+	if err != nil {
+		t.Fatalf("first runConfigInit(node) error = %v", err)
+	}
+
+	// Append Machine mode with same default health_port 65530.
+	err = runConfigInit([]string{
+		"--config", cfgPath,
+		"--credentials-in", credPath,
+		"--mode", "machine",
+		"--panel-url", "https://panel.example.com",
+		"--machine-id", "1",
+		"--token", "tok2",
+		"--health-port", "65530",
+		"--output", cfgPath,
+		"--credentials-out", credPath,
+		"--meta", metaPath,
+		"--install-root", dir,
+	})
+	if err != nil {
+		t.Fatalf("second runConfigInit(machine) error = %v", err)
+	}
+
+	root, err := loadWritableRootConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadWritableRootConfig() error = %v", err)
+	}
+	if len(root.Instances) != 2 {
+		t.Fatalf("len(Instances) = %d, want 2", len(root.Instances))
+	}
+	if root.Instances[0].HealthPort != 65530 || root.Instances[1].HealthPort != 0 {
+		t.Fatalf("HealthPorts = (%d, %d), want (65530, 0)", root.Instances[0].HealthPort, root.Instances[1].HealthPort)
+	}
+}

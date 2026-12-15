@@ -2,10 +2,8 @@ package xray
 
 import (
 	"encoding/base64"
-	"encoding/pem"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 
@@ -29,8 +27,10 @@ func fixedDNSConfig() M {
 
 // enforceFreedomIPv4 ensures every freedom outbound uses
 // streamSettings.sockopt.domainStrategy = "ForceIPv4" (the upstream xray-core
-// v26 non-deprecated setting) so all direct connections strictly resolve IPv4
-// through the fixed Xray DNS (8.8.8.8, 8.8.4.4).
+// v26.11+ canonical setting, which also drives freedom's FullCone UDP
+// PacketWriter via resolveStrategy) and strips deprecated settings-level
+// domainStrategy/targetStrategy so all direct TCP/UDP traffic strictly
+// resolves IPv4 through the fixed Xray DNS (8.8.8.8, 8.8.4.4).
 func enforceFreedomIPv4(outbounds []M) {
 	for _, ob := range outbounds {
 		proto, _ := ob["protocol"].(string)
@@ -39,7 +39,13 @@ func enforceFreedomIPv4(outbounds []M) {
 		}
 		if settings, ok := ob["settings"].(M); ok && settings != nil {
 			delete(settings, "domainStrategy")
+			delete(settings, "targetStrategy")
+			if len(settings) == 0 {
+				delete(ob, "settings")
+			}
 		}
+		delete(ob, "targetStrategy")
+
 		ss, ok := ob["streamSettings"].(M)
 		if !ok || ss == nil {
 			ss = M{}
@@ -78,7 +84,6 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		outbounds = append([]M{{
 			"protocol": "freedom",
 			"tag":      "direct",
-			"settings": M{},
 			"streamSettings": M{
 				"sockopt": M{
 					"domainStrategy": "ForceIPv4",
@@ -131,10 +136,22 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	} else {
 		nlog.Core().Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",
 			"protocol", nc.Protocol,
-			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http")
+			"tls", nc.TLS,
+			"supported", "vless (reality), shadowsocks")
 	}
 
 	mergeCustomXray(cfg, kcfg)
+
+	// Enable route-only sniffing only when routing rules exist so domain-based
+	// rules match IP-addressed client traffic without adding sniffing overhead
+	// or server-first protocol delays on default direct-only nodes.
+	if inbound != nil && routingHasRules(cfg["routing"]) {
+		inbound["sniffing"] = M{
+			"enabled":      true,
+			"destOverride": []string{"http", "tls", "quic"},
+			"routeOnly":    true,
+		}
+	}
 
 	// Re-enforce fixed DNS and IPv4-only freedom strategy after any custom merge.
 	cfg["dns"] = fixedDNSConfig()
@@ -142,6 +159,21 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		enforceFreedomIPv4(obs)
 	}
 	return cfg
+}
+
+func routingHasRules(routingRaw interface{}) bool {
+	routing, ok := routingRaw.(M)
+	if !ok || routing == nil {
+		return false
+	}
+	switch rules := routing["rules"].(type) {
+	case []M:
+		return len(rules) > 0
+	case []interface{}:
+		return len(rules) > 0
+	default:
+		return false
+	}
 }
 
 func routingUsesOutbound(routingCfg M, tag string) bool {
@@ -159,7 +191,8 @@ func routingUsesOutbound(routingCfg M, tag string) bool {
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)
 // into an Xray outbound object. Xray uses a nested layout where protocol-
-// specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
+// specific fields go inside a "settings" key, and chain proxying uses
+// streamSettings.sockopt.dialerProxy (proxySettings was removed in xray-core).
 func outboundConfigToXray(oc model.OutboundConfig) M {
 	m := M{
 		"protocol": oc.Protocol,
@@ -169,7 +202,11 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		m["settings"] = oc.Settings
 	}
 	if oc.ProxyTag != "" {
-		m["proxySettings"] = M{"tag": oc.ProxyTag}
+		m["streamSettings"] = M{
+			"sockopt": M{
+				"dialerProxy": oc.ProxyTag,
+			},
+		}
 	}
 	return m
 }
@@ -269,7 +306,7 @@ func xrayLogLevel(level string) string {
 	}
 }
 
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) M {
 	listenAddr := "::"
 	if nc.ListenIP != "" {
 		listenAddr = nc.ListenIP
@@ -279,33 +316,17 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		"listen":   listenAddr,
 		"port":     nc.ServerPort,
 		"protocol": nc.Protocol,
-		"sniffing": M{
-			"enabled":      true,
-			"destOverride": []string{"http", "tls", "quic"},
-			"routeOnly":    true,
-		},
-		"streamSettings": M{
-			"sockopt": M{
-				"reusePort": true,
-			},
-		},
 	}
 
 	switch nc.Protocol {
-	case "vmess":
-		return buildVMess(base, nc, users, tc)
 	case "vless":
-		return buildVLESS(base, nc, users, tc)
-	case "trojan":
-		return buildTrojan(base, nc, users, tc)
+		if nc.TLS != 2 {
+			nlog.Core().Warn("xray: vless inbound only supports REALITY (tls=2)", "tls", nc.TLS)
+			return nil
+		}
+		return buildVLESSReality(base, nc, users)
 	case "shadowsocks":
 		return buildShadowsocks(base, nc, users)
-	case "socks":
-		return buildSocks(base, nc, users, tc)
-	case "http":
-		return buildHTTP(base, nc, users, tc)
-	case "hysteria":
-		return buildHysteria(base, nc, users, tc)
 	default:
 		return nil
 	}
@@ -317,22 +338,7 @@ func userEmail(userID int) string {
 	return fmt.Sprintf("user@%d", userID)
 }
 
-func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	clients := make([]M, 0, len(users))
-	for _, u := range users {
-		clients = append(clients, M{
-			"id":      u.UUID,
-			"alterId": 0,
-			"email":   userEmail(u.ID),
-		})
-	}
-	base["settings"] = M{"clients": clients}
-
-	applyStreamSettings(base, nc, tc, false)
-	return base
-}
-
-func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func buildVLESSReality(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	clients := make([]M, 0, len(users))
 	for _, u := range users {
 		client := M{
@@ -353,25 +359,7 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 		"decryption": decryption,
 	}
 
-	applyStreamSettings(base, nc, tc, false)
-	return base
-}
-
-func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	clients := make([]M, len(users))
-	for i := range users {
-		u := &users[i]
-		clients[i] = M{
-			"password": u.UUID,
-			"email":    userEmail(u.ID),
-		}
-	}
-	base["settings"] = M{"clients": clients}
-
-	// Trojan requires TLS or Reality. If the panel omitted tls=1/2, force TLS
-	// without mutating the caller's NodeSpec.
-	forceTLS := nc.TLS != 1 && nc.TLS != 2
-	applyStreamSettings(base, nc, tc, forceTLS)
+	applyRealityStreamSettings(base, nc)
 	return base
 }
 
@@ -446,142 +434,38 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 
 	if nc.GetProxyProtocol() {
 		ss := preserveSockopt(base)
-		sockopt := ss["sockopt"].(M)
-		sockopt["acceptProxyProtocol"] = true
+		setAcceptProxyProtocol(ss)
 		base["streamSettings"] = ss
 	}
 	return base
 }
 
-func buildSocks(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	base["protocol"] = "socks"
-	accounts := make([]M, 0, len(users))
-	for _, u := range users {
-		accounts = append(accounts, M{
-			"user": u.UUID,
-			"pass": u.UUID,
-		})
-	}
-	base["settings"] = M{
-		"auth":     "password",
-		"accounts": accounts,
-		"udp":      true,
-	}
-
-	if nc.TLS == 1 || nc.GetProxyProtocol() {
-		applyStreamSettings(base, nc, tc, false)
-	}
-	return base
-}
-
-func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	base["protocol"] = "http"
-	accounts := make([]M, 0, len(users))
-	for _, u := range users {
-		accounts = append(accounts, M{
-			"user": u.UUID,
-			"pass": u.UUID,
-		})
-	}
-	base["settings"] = M{
-		"accounts": accounts,
-	}
-
-	if nc.TLS == 1 || nc.GetProxyProtocol() {
-		applyStreamSettings(base, nc, tc, false)
-	}
-	return base
-}
-
-// buildHysteria creates a Hysteria v2 inbound for upstream xray-core.
-func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	if nc.Version != 2 {
-		nlog.Core().Warn("xray: only supports hysteria v2, skipping v1 inbound")
-		return nil
-	}
-
-	clients := make([]M, 0, len(users))
-	for _, u := range users {
-		clients = append(clients, M{
-			"auth":  u.UUID,
-			"email": userEmail(u.ID),
-		})
-	}
-	base["settings"] = M{
-		"version": nc.Version,
-		"clients": clients,
-	}
-
-	ss := preserveSockopt(base)
-	ss["network"] = "hysteria"
-	ss["hysteriaSettings"] = M{
-		"version":        nc.Version,
-		"udpIdleTimeout": 60,
-	}
-
-	finalMask := M{}
-	if strings.EqualFold(strings.TrimSpace(nc.Obfs), "salamander") && nc.ObfsPassword != "" {
-		finalMask["udp"] = []M{
-			{
-				"type": "salamander",
-				"settings": M{
-					"password": nc.ObfsPassword,
-				},
-			},
-		}
-	} else if nc.Obfs != "" && !strings.EqualFold(strings.TrimSpace(nc.Obfs), "salamander") {
-		nlog.Core().Warn("xray: unsupported hysteria obfs type, ignoring", "obfs", nc.Obfs)
-	}
-
-	if nc.UpMbps > 0 || nc.DownMbps > 0 {
-		quicParams := M{}
-		if nc.UpMbps > 0 {
-			quicParams["brutalUp"] = fmt.Sprintf("%d mbps", nc.UpMbps)
-		}
-		if nc.DownMbps > 0 {
-			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
-		}
-		finalMask["quicParams"] = quicParams
-	}
-
-	if len(finalMask) > 0 {
-		ss["finalmask"] = finalMask
-	}
-
-	if tc.HasCert() {
-		ss["security"] = "tls"
-		ss["tlsSettings"] = buildTLSSettings(nc, tc, []string{"h3"})
-	} else {
-		nlog.Core().Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
-	}
-
-	if nc.GetProxyProtocol() {
-		sockopt := ss["sockopt"].(M)
-		sockopt["acceptProxyProtocol"] = true
-	}
-
-	base["streamSettings"] = ss
-	return base
-}
-
-// preserveSockopt extracts existing streamSettings.sockopt (such as reusePort)
-// into a fresh streamSettings map so transport builders never drop it.
+// preserveSockopt clones any existing streamSettings.sockopt entries into a
+// fresh streamSettings map without injecting unsupported fields.
 func preserveSockopt(base M) M {
 	ss := M{}
-	sockopt := M{"reusePort": true}
 	if existingSS, ok := base["streamSettings"].(M); ok {
-		if existingSockopt, ok := existingSS["sockopt"].(M); ok {
-			sockopt = M{}
+		if existingSockopt, ok := existingSS["sockopt"].(M); ok && len(existingSockopt) > 0 {
+			sockopt := M{}
 			for k, v := range existingSockopt {
 				sockopt[k] = v
 			}
+			ss["sockopt"] = sockopt
 		}
 	}
-	ss["sockopt"] = sockopt
 	return ss
 }
 
-func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert, forceTLS bool) {
+func setAcceptProxyProtocol(ss M) {
+	sockopt, ok := ss["sockopt"].(M)
+	if !ok || sockopt == nil {
+		sockopt = M{}
+		ss["sockopt"] = sockopt
+	}
+	sockopt["acceptProxyProtocol"] = true
+}
+
+func applyRealityStreamSettings(base M, nc *model.NodeSpec) {
 	ss := preserveSockopt(base)
 
 	// Network / transport
@@ -716,64 +600,16 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert, forceTLS
 		}
 	}
 
-	// TLS / Reality
-	tlsMode := nc.TLS
-	if forceTLS && tlsMode != 1 && tlsMode != 2 {
-		tlsMode = 1
-	}
-	if tlsMode == 1 {
-		ss["security"] = "tls"
-		ss["tlsSettings"] = buildTLSSettings(nc, tc, nil)
-	} else if tlsMode == 2 {
-		ss["security"] = "reality"
-		ss["realitySettings"] = buildRealitySettings(nc)
-	}
+	// REALITY security
+	ss["security"] = "reality"
+	ss["realitySettings"] = buildRealitySettings(nc)
 
 	// Proxy Protocol
 	if nc.GetProxyProtocol() {
-		sockopt := ss["sockopt"].(M)
-		sockopt["acceptProxyProtocol"] = true
+		setAcceptProxyProtocol(ss)
 	}
 
 	base["streamSettings"] = ss
-}
-
-func buildTLSSettings(nc *model.NodeSpec, tc kernel.TLSCert, defaultALPN []string) M {
-	tlsSettings := M{}
-	serverName := nc.ServerName
-	if serverName == "" && nc.Host != "" {
-		serverName = nc.Host
-	}
-	if serverName != "" {
-		tlsSettings["serverName"] = serverName
-	}
-
-	alpnSet := false
-	if nc.TLSSettings != nil {
-		if sn, ok := nc.TLSSettings["server_name"]; ok {
-			if snStr := strings.TrimSpace(fmt.Sprintf("%v", sn)); snStr != "" && sn != nil {
-				tlsSettings["serverName"] = snStr
-			}
-		}
-		if alpn := parseStringSlice(nc.TLSSettings["alpn"]); len(alpn) > 0 {
-			tlsSettings["alpn"] = alpn
-			alpnSet = true
-		}
-		if echKeys := extractECHServerKeys(nc.TLSSettings); echKeys != "" {
-			tlsSettings["echServerKeys"] = echKeys
-		}
-	}
-	if !alpnSet && len(defaultALPN) > 0 {
-		tlsSettings["alpn"] = defaultALPN
-	}
-	if tc.HasCert() {
-		tlsCert := M{
-			"certificate": []string{string(tc.CertPEM)},
-			"key":         []string{string(tc.KeyPEM)},
-		}
-		tlsSettings["certificates"] = []M{tlsCert}
-	}
-	return tlsSettings
 }
 
 func buildRealitySettings(nc *model.NodeSpec) M {
@@ -1160,59 +996,4 @@ func sanitizeEmptyArrays(m map[string]interface{}) {
 			sanitizeEmptyArrays(val)
 		}
 	}
-}
-
-// extractECHServerKeys extracts the ECH private key from tls_settings.ech
-// and converts it from PEM to base64 for xray-core's echServerKeys field.
-func extractECHServerKeys(tlsSettings map[string]interface{}) string {
-	echRaw, ok := tlsSettings["ech"]
-	if !ok {
-		return ""
-	}
-	echMap, ok := echRaw.(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	enabled, _ := echMap["enabled"].(bool)
-	if !enabled {
-		return ""
-	}
-
-	// Try inline key first, then key_path
-	var pemData []byte
-	if key, _ := echMap["key"].(string); key != "" {
-		pemData = []byte(key)
-	} else if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			nlog.Core().Warn("ECH enabled but key_path read failed", "error", err)
-			return ""
-		}
-		pemData = data
-	} else {
-		nlog.Core().Warn("ECH enabled but no key or key_path provided")
-		return ""
-	}
-
-	return echPEMToBase64(pemData)
-}
-
-// echPEMToBase64 parses an "ECH KEYS" PEM block and returns base64 of the raw bytes.
-// If the input is not valid PEM or has the wrong type, it returns empty string.
-func echPEMToBase64(data []byte) string {
-	trimmed := strings.TrimSpace(string(data))
-	if !strings.Contains(trimmed, "-----") {
-		// Assume already raw base64
-		return trimmed
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		nlog.Core().Warn("ECH key: invalid PEM data")
-		return ""
-	}
-	if block.Type != "ECH KEYS" {
-		nlog.Core().Warn("ECH key: unexpected PEM type", "expected", "ECH KEYS", "got", block.Type)
-		return ""
-	}
-	return base64.StdEncoding.EncodeToString(block.Bytes)
 }

@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -12,8 +13,8 @@ import (
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayCore "github.com/xtls/xray-core/core"
 	xraystats "github.com/xtls/xray-core/features/stats"
-	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport"
 	"golang.org/x/time/rate"
 )
@@ -57,10 +58,10 @@ func newStatsBackedXray(t *testing.T, proto string, users []model.UserSpec, ld *
 	return x, mgr
 }
 
-func TestXrayProtocolsIncludesAllSupported(t *testing.T) {
+func TestXrayProtocolsOnlyRealityAndShadowsocks(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	got := x.Protocols()
-	expected := []string{"vmess", "vless", "trojan", "shadowsocks", "hysteria", "socks", "http"}
+	expected := []string{"vless", "shadowsocks"}
 	if len(got) != len(expected) {
 		t.Fatalf("Protocols() = %v, want %v", got, expected)
 	}
@@ -139,28 +140,6 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	}
 }
 
-func TestXrayAggregateStatsSocksAndHTTPUsesUUID(t *testing.T) {
-	for _, proto := range []string{"socks", "http"} {
-		t.Run(proto, func(t *testing.T) {
-			users := []model.UserSpec{{ID: 3, UUID: "socks-user-uuid"}}
-			x, mgr := newStatsBackedXray(t, proto, users, nil)
-
-			up := mustRegisterCounter(t, mgr, "user>>>socks-user-uuid>>>traffic>>>uplink")
-			down := mustRegisterCounter(t, mgr, "user>>>socks-user-uuid>>>traffic>>>downlink")
-			up.Add(512)
-			down.Add(1024)
-
-			traffic, _, _, err := x.GetUserTraffic(context.Background())
-			if err != nil {
-				t.Fatalf("GetUserTraffic() error = %v", err)
-			}
-			if got := traffic[3]; got != [2]int64{512, 1024} {
-				t.Fatalf("traffic[3] = %v, want [512 1024]", got)
-			}
-		})
-	}
-}
-
 func TestXrayUpdateDispatcherLimitsPropagatesDeviceAndSpeedMetadata(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
@@ -232,7 +211,7 @@ func TestXrayCapabilities(t *testing.T) {
 	}
 }
 
-func TestXrayToMemoryUserSS2022AndHysteria(t *testing.T) {
+func TestXrayToMemoryUserSS2022AndVLESS(t *testing.T) {
 	u := model.UserSpec{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
 
 	// SS2022: toMemoryUser must encode user key identically to buildShadowsocks
@@ -248,24 +227,30 @@ func TestXrayToMemoryUserSS2022AndHysteria(t *testing.T) {
 		t.Fatalf("expected *ss2022.MemoryAccount, got %T", muSS.Account)
 	}
 	wantKey, _ := ss2022UserKey("2022-blake3-aes-128-gcm", u.UUID)
-	if accSS.Key != wantKey {
-		t.Fatalf("ss2022 key = %q, want %q", accSS.Key, wantKey)
+	if gotKey := base64.StdEncoding.EncodeToString(accSS.Key); gotKey != wantKey {
+		t.Fatalf("ss2022 key = %q (len=%d), want %q", gotKey, len(accSS.Key), wantKey)
 	}
 
-	// Hysteria2: toMemoryUser must build hysteriaAccount.MemoryAccount for hitless updates
-	muHy, err := toMemoryUser("hysteria", &model.NodeSpec{
-		Protocol: "hysteria",
-		Version:  2,
+	// VLESS REALITY: toMemoryUser must build *vless.MemoryAccount with flow preserved
+	muVLESS, err := toMemoryUser("vless", &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      2,
+		Flow:     "xtls-rprx-vision",
 	}, u)
 	if err != nil {
-		t.Fatalf("toMemoryUser(hysteria) error = %v", err)
+		t.Fatalf("toMemoryUser(vless) error = %v", err)
 	}
-	accHy, ok := muHy.Account.(*hysteriaAccount.MemoryAccount)
+	accVLESS, ok := muVLESS.Account.(*vless.MemoryAccount)
 	if !ok {
-		t.Fatalf("expected *hysteriaAccount.MemoryAccount, got %T", muHy.Account)
+		t.Fatalf("expected *vless.MemoryAccount, got %T", muVLESS.Account)
 	}
-	if accHy.Auth != u.UUID {
-		t.Fatalf("hysteria auth = %q, want %q", accHy.Auth, u.UUID)
+	if accVLESS.Flow != "xtls-rprx-vision" {
+		t.Fatalf("vless flow = %q, want xtls-rprx-vision", accVLESS.Flow)
+	}
+
+	// Unsupported protocols must be rejected
+	if _, err := toMemoryUser("vmess", &model.NodeSpec{Protocol: "vmess"}, u); err == nil {
+		t.Fatal("expected unsupported protocol vmess to fail toMemoryUser")
 	}
 }
 
@@ -328,7 +313,8 @@ func TestXrayCloseUserConnectionsInterruptsDispatcher(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
 	x.limitDispatcher = ld
-	x.protocol = "trojan"
+	x.protocol = "shadowsocks"
+	x.nodeConfig = &model.NodeSpec{Protocol: "shadowsocks", Cipher: "aes-128-gcm"}
 	x.updateDispatcherLimits([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
 
 	r := &interruptTrackingReader{}

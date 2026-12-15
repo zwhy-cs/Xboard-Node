@@ -3,7 +3,6 @@ package xray
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,12 +18,9 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
-	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
-	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/proxy/vmess"
 	"golang.org/x/time/rate"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -96,8 +92,7 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 
 func (x *Xray) Protocols() []string {
 	return []string{
-		"vmess", "vless", "trojan", "shadowsocks",
-		"hysteria", "socks", "http",
+		"vless", "shadowsocks",
 	}
 }
 
@@ -671,23 +666,13 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 	return um, nil
 }
 
-// toMemoryUser converts a model.UserSpec into an xray protocol.MemoryUser for the
-// given protocol. Each protocol needs a different Account type.
+// toMemoryUser converts a model.UserSpec into an xray protocol.MemoryUser for
+// the supported protocols (VLESS REALITY and Shadowsocks).
 func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol.MemoryUser, error) {
 	email := userEmail(u.ID)
 	mu := &protocol.MemoryUser{Email: email, Level: 0}
 
 	switch proto {
-	case "vmess":
-		id, err := uuid.ParseString(u.UUID)
-		if err != nil {
-			return nil, fmt.Errorf("parse vmess UUID: %w", err)
-		}
-		mu.Account = &vmess.MemoryAccount{
-			ID:       protocol.NewID(id),
-			Security: protocol.SecurityType_AUTO,
-		}
-
 	case "vless":
 		id, err := uuid.ParseString(u.UUID)
 		if err != nil {
@@ -702,12 +687,6 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		}
 		mu.Account = account
 
-	case "trojan":
-		mu.Account = &trojan.MemoryAccount{
-			Password: u.UUID,
-			Key:      trojanHexSha224(u.UUID),
-		}
-
 	case "shadowsocks":
 		cipher := ""
 		if nc != nil {
@@ -715,7 +694,11 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		}
 		if key, isSS2022 := ss2022UserKey(cipher, u.UUID); isSS2022 {
 			// 2022-blake3 multi-user mode: must match Helper::uuidToBase64 encoding.
-			mu.Account = &ss2022.MemoryAccount{Key: key}
+			acc, err := (&ss2022.Account{Key: key}).AsAccount()
+			if err != nil {
+				return nil, fmt.Errorf("build ss2022 account: %w", err)
+			}
+			mu.Account = acc
 		} else {
 			// Traditional SS — build via AsAccount path.
 			ct := parseCipherType(cipher)
@@ -726,13 +709,8 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			mu.Account = cipherObj
 		}
 
-	case "hysteria":
-		mu.Account = &hysteriaAccount.MemoryAccount{
-			Auth: u.UUID,
-		}
-
 	default:
-		return nil, fmt.Errorf("protocol %q does not support MemoryUser", proto)
+		return nil, fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", proto)
 	}
 
 	return mu, nil
@@ -749,29 +727,8 @@ func parseCipherType(cipher string) shadowsocks.CipherType {
 		return shadowsocks.CipherType_CHACHA20_POLY1305
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
-	case "none", "plain":
-		return shadowsocks.CipherType_NONE
 	default:
 		return shadowsocks.CipherType_AES_256_GCM
-	}
-}
-
-// trojanHexSha224 computes the SHA-224 hex key used by trojan protocol.
-func trojanHexSha224(password string) []byte {
-	// Replicates the exact logic from xray-core/proxy/trojan/config.go hexSha224
-	h := sha256.New224()
-	h.Write([]byte(password))
-	buf := make([]byte, 56)
-	hexEncode(buf, h.Sum(nil))
-	return buf
-}
-
-// hexEncode is a minimal hex encoder (avoids importing encoding/hex).
-func hexEncode(dst, src []byte) {
-	const hextable = "0123456789abcdef"
-	for i, v := range src {
-		dst[i*2] = hextable[v>>4]
-		dst[i*2+1] = hextable[v&0x0f]
 	}
 }
 
@@ -842,16 +799,9 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 }
 
 // statsKeyForUser returns the email identifier used by xray-core's stats
-// pipeline for the given protocol and user.
-// Most protocols use "user@<id>" from client config; socks and http inbounds
-// set inbound.User.Email to the authenticated username (user UUID).
-func statsKeyForUser(proto string, u model.UserSpec) string {
-	switch proto {
-	case "socks", "http":
-		return u.UUID
-	default:
-		return userEmail(u.ID)
-	}
+// pipeline for the given user.
+func statsKeyForUser(_ string, u model.UserSpec) string {
+	return userEmail(u.ID)
 }
 
 // aggregateStats reads xray's built-in stats counters and returns per-user

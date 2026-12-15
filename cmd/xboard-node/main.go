@@ -99,7 +99,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		nlog.Core().Error("failed to normalize initial config", "error", err)
 		os.Exit(1)
 	}
-	startHealth(initialInstances[0].HealthPort)
+	startHealth(resolveHealthPort(initialRoot, initialInstances))
 	defer func() {
 		if healthSrv != nil {
 			healthSrv.Close()
@@ -152,12 +152,14 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			os.Exit(1)
 		}
 
-		if instances[0].HealthPort != healthPort {
+		targetHealthPort := resolveHealthPort(root, instances)
+		if targetHealthPort != healthPort {
 			if healthSrv != nil {
 				healthSrv.Close()
 				healthSrv = nil
+				healthPort = 0
 			}
-			startHealth(instances[0].HealthPort)
+			startHealth(targetHealthPort)
 		}
 
 		errCh := make(chan error, len(instances))
@@ -243,6 +245,21 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		root = newRoot
 		nlog.Core().Info("reload complete, services restarting with new config")
 	}
+}
+
+// resolveHealthPort determines the process-level health check port using the
+// same precedence as xbctl: first non-zero instance health_port, falling back
+// to the top-level health_port.
+func resolveHealthPort(root *config.RootConfig, instances []*config.Config) int {
+	for _, inst := range instances {
+		if inst != nil && inst.HealthPort > 0 {
+			return inst.HealthPort
+		}
+	}
+	if root != nil && root.Config.HealthPort > 0 {
+		return root.Config.HealthPort
+	}
+	return 0
 }
 
 // applyRuntimeConfig wires up Go runtime memory limits from the config file.

@@ -225,9 +225,11 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	}
 
 	var release func()
+	var cancel context.CancelFunc
 	if email != "" {
+		ctx, cancel = context.WithCancel(ctx)
 		lim := d.resolveSpeedLimiter(email)
-		release = d.trackLink(link, email, sourceIP, isTCP, lim, ctx)
+		release = d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, cancel)
 		if lim != nil {
 			link.Reader = &rateLimitedReader{
 				Reader:  link.Reader,
@@ -240,6 +242,9 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	err = d.innerDisp.DispatchLink(ctx, dest, link)
 	if release != nil {
 		release()
+	}
+	if cancel != nil {
+		cancel()
 	}
 	return err
 }
@@ -294,6 +299,10 @@ func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Accoun
 // rate limiting) without touching link.Reader, keeping mux/XUDP compatible.
 // Returns the idempotent release callback.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) func() {
+	return d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, nil)
+}
+
+func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) func() {
 	d.connCount.Add(1)
 	connID := d.nextConnID.Add(1)
 	origReader := link.Reader
@@ -311,6 +320,9 @@ func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string
 	}
 
 	d.registerConnWithID(email, connID, func() {
+		if cancel != nil {
+			cancel()
+		}
 		common.Interrupt(origReader)
 		common.Interrupt(origWriter)
 		onClose()

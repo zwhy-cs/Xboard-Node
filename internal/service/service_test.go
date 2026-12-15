@@ -39,8 +39,8 @@ type fakeKernel struct {
 	deviceLimitFunc func(string) (int, bool)
 }
 
-func (f *fakeKernel) Name() string { return "fake" }
-func (f *fakeKernel) Protocols() []string { return []string{"vless"} }
+func (f *fakeKernel) Name() string        { return "fake" }
+func (f *fakeKernel) Protocols() []string { return []string{"vless", "shadowsocks"} }
 func (f *fakeKernel) Capabilities() kernel.Capabilities { return kernel.Capabilities{} }
 func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _ = nodeConfig, users
@@ -287,6 +287,8 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 			Config: &model.NodeSpec{
 				Protocol:       "vless",
 				ServerPort:     443,
+				TLS:            2,
+				TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "zero-users.example.com"},
 				KernelLogLevel: "info",
 				CertConfig: &config.CertConfig{
 					CertMode: "self",
@@ -332,9 +334,11 @@ func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnCertError(t *testing.T)
 	s.source = src
 
 	initialCfg := &model.NodeSpec{
-		Protocol:   "vless",
-		ServerPort: 443,
-		CertConfig: &config.CertConfig{CertMode: "self", Domain: "ok.example.com"},
+		Protocol:    "vless",
+		ServerPort:  443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+		CertConfig:  &config.CertConfig{CertMode: "self", Domain: "ok.example.com"},
 	}
 	if _, err := s.applyRemoteOverrides(context.Background(), initialCfg); err != nil {
 		t.Fatalf("initial applyRemoteOverrides() error = %v", err)
@@ -346,8 +350,10 @@ func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnCertError(t *testing.T)
 
 	// Push config update with an unreadable cert_file — must NOT commit hash or reload kernel.
 	badCfg := &model.NodeSpec{
-		Protocol:   "vless",
-		ServerPort: 8443,
+		Protocol:    "vless",
+		ServerPort:  8443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
 		CertConfig: &config.CertConfig{
 			CertMode: "file",
 			CertFile: "/nonexistent/cert.pem",
@@ -391,12 +397,22 @@ func TestApplyPullResultResetsETagsOnReloadFailure(t *testing.T) {
 	src := &fakeSource{}
 	s.source = src
 
-	initialCfg := &model.NodeSpec{Protocol: "vless", ServerPort: 443}
+	initialCfg := &model.NodeSpec{
+		Protocol:    "vless",
+		ServerPort:  443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+	}
 	s.lastConfig = initialCfg
 	s.lastConfigHash = computeConfigHash(initialCfg)
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
 
-	nextCfg := &model.NodeSpec{Protocol: "vless", ServerPort: 8443}
+	nextCfg := &model.NodeSpec{
+		Protocol:    "vless",
+		ServerPort:  8443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+	}
 	s.applyPullResult(context.Background(), pullResult{
 		config:     nextCfg,
 		configHash: computeConfigHash(nextCfg),
@@ -416,14 +432,14 @@ func TestApplyPullResultResetsETagsOnReloadFailure(t *testing.T) {
 
 func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"http"}, &model.NodeSpec{
-		Protocol: "http",
+	err := validateNodeRuntime(cfg, []string{"vless", "shadowsocks"}, &model.NodeSpec{
+		Protocol: "shadowsocks",
 		CertConfig: &config.CertConfig{
 			CertMode:    "dns",
 			DNSProvider: "3123123",
 			Domain:      "example.com",
 		},
-	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	}, kernel.TLSCert{})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -435,17 +451,28 @@ func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	}
 }
 
-func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
+func TestValidateNodeRuntimeRejectsNonRealityVLESSAndOtherProtocols(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"hysteria"}, &model.NodeSpec{
-		Protocol: "hysteria",
-		CertConfig: &config.CertConfig{
-			CertMode: "self",
-			Domain:   "example.com",
-		},
-	}, kernel.TLSCert{})
-	if err != nil {
-		t.Fatalf("expected self-managed TLS config to pass validation, got %v", err)
+	supported := []string{"vless", "shadowsocks"}
+
+	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      1,
+	}, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected non-REALITY vless to be rejected")
+	}
+
+	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
+		Protocol: "vmess",
+	}, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected unsupported vmess protocol to be rejected")
+	}
+
+	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
+		Protocol: "shadowsocks",
+		Cipher:   "2022-blake3-aes-128-gcm",
+	}, kernel.TLSCert{}); err != nil {
+		t.Fatalf("expected shadowsocks to pass validation, got %v", err)
 	}
 }
 

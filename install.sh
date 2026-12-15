@@ -17,16 +17,15 @@ CREDENTIALS_FILE="${INSTALL_ROOT}/credentials.env"
 BINARY_PATH="/usr/local/bin/xboard-node"
 SERVICE_NAME="xboard-node.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
+TEMPLATE_SERVICE_NAME="xboard-node@.service"
+TEMPLATE_SERVICE_PATH="/etc/systemd/system/${TEMPLATE_SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/xbctl"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
-CLI_BINARY_SOURCE=""
 DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="xray"
 DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
-DEFAULT_LOG_LEVEL="info"
-DEFAULT_KERNEL_LOG_LEVEL="warn"
 DEFAULT_DOWNLOAD_BASE="https://github.com/zwhy-cs/Xboard-Node/releases"
 
 ACTION="${DEFAULT_ACTION}"
@@ -45,7 +44,6 @@ RUNTIME_GOGC=""
 BINARY_SOURCE=""
 CLI_BINARY_SOURCE=""
 FORCE_RECONFIGURE=0
-PURGE=0
 YES=0
 ARCH=""
 OS=""
@@ -55,6 +53,9 @@ TMP_DIR=""
 BACKUP_PATH=""
 SERVICE_EXISTED=0
 CLEANUP_DONE=0
+LEGACY_UPGRADE=0
+LEGACY_CONFIGS=()
+LEGACY_RESTART_UNITS=()
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -69,6 +70,21 @@ cleanup_tmp() {
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
+}
+
+read_prompt() {
+    local prompt="$1"
+    local var_name="$2"
+    local reply=""
+    if [ -t 0 ]; then
+        read -r -p "$prompt" reply || true
+    elif [ -r /dev/tty ]; then
+        read -r -p "$prompt" reply </dev/tty || true
+    else
+        log_error "Non-interactive shell without TTY; re-run with --yes"
+        exit 1
+    fi
+    printf -v "$var_name" '%s' "$reply"
 }
 
 load_health_port_from_config() {
@@ -99,11 +115,41 @@ load_health_port_from_config() {
 
 rollback_install() {
     log_warn "Rolling back installation"
+    rm -f \
+        "${BINARY_PATH}.new" \
+        "/usr/local/bin/.xboard-node.new" \
+        "${CLI_PATH}.new" \
+        "/usr/local/bin/.xbctl.new" \
+        2>/dev/null || true
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
         if [ -f "$BACKUP_PATH/xboard-node" ]; then
             install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH"
         else
             rm -f "$BINARY_PATH"
+        fi
+        if [ -f "$BACKUP_PATH/xbctl" ]; then
+            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
+        else
+            rm -f "$CLI_PATH"
+        fi
+        if [ "$LEGACY_UPGRADE" -eq 1 ]; then
+            if [ -d "$BACKUP_PATH/legacy" ]; then
+                local cfg nid
+                for cfg in "$BACKUP_PATH"/legacy/*/config.yml; do
+                    [ -f "$cfg" ] || continue
+                    nid=$(basename "$(dirname "$cfg")")
+                    install -m 600 "$cfg" "${INSTALL_ROOT}/${nid}/config.yml"
+                done
+            fi
+            systemctl daemon-reload || true
+            local unit
+            for unit in "${LEGACY_RESTART_UNITS[@]}"; do
+                [ -n "$unit" ] || continue
+                systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+                systemctl restart "$unit" >/dev/null 2>&1 || true
+            done
+            log_warn "Rollback complete"
+            return 0
         fi
         if [ -f "$BACKUP_PATH/config.yml" ]; then
             install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
@@ -119,11 +165,6 @@ rollback_install() {
             install -m 644 "$BACKUP_PATH/install-meta.json" "$INSTALL_META"
         else
             rm -f "$INSTALL_META"
-        fi
-        if [ -f "$BACKUP_PATH/xbctl" ]; then
-            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
-        else
-            rm -f "$CLI_PATH"
         fi
         if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
             install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
@@ -165,13 +206,14 @@ trap cleanup_tmp EXIT
 usage() {
     cat <<'HELP'
 
-  xboard-node Installer
+  xboard-node Installer & Manager
 
   ACTIONS:
-    install      Install or reconcile the configured deployment (default)
-    upgrade      Upgrade binary and restart service
-    uninstall    Remove installed service and binary (config kept unless --purge)
-    status       Show current installation status
+    install      Install Node mode or Machine mode deployment (default when panel args given)
+    status       Show current Xboard-Node status and latest 20 xray logs
+    uninstall    Completely remove Xboard-Node (service, binaries, configs, certs & data)
+    upgrade      Upgrade existing Node/Machine installation and restart service
+    restart      Restart Xboard-Node service and verify health
     help         Show this help
 
   MODES (auto-detected from --node-id or --machine-id if omitted):
@@ -198,75 +240,99 @@ usage() {
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
-    --purge             With uninstall, delete /etc/xboard-node too
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
+    sudo bash install.sh status
     sudo bash install.sh upgrade
-    sudo bash install.sh uninstall --purge --yes
+    sudo bash install.sh restart
+    sudo bash install.sh uninstall --yes
 
 HELP
+}
+
+require_arg() {
+    if [ "$2" -lt 2 ]; then
+        log_error "Option $1 requires a value"
+        exit 1
+    fi
 }
 
 parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|upgrade|uninstall|status|help)
+            install|status|uninstall|upgrade|update|restart|help)
                 ACTION="$1"
+                if [ "$ACTION" = "update" ]; then
+                    ACTION="upgrade"
+                fi
                 shift
                 ;;
             --mode)
+                require_arg "$1" $#
                 MODE="$2"
                 shift 2
                 ;;
             --panel|-a|--api)
+                require_arg "$1" $#
                 PANEL_URL="$2"
                 shift 2
                 ;;
             --token|-t)
+                require_arg "$1" $#
                 TOKEN="$2"
                 shift 2
                 ;;
             --node-id|-n)
+                require_arg "$1" $#
                 NODE_ID="$2"
                 shift 2
                 ;;
             --node-type|-T)
+                require_arg "$1" $#
                 NODE_TYPE="$2"
                 shift 2
                 ;;
             --machine-id)
+                require_arg "$1" $#
                 MACHINE_ID="$2"
                 shift 2
                 ;;
             --kernel|-k)
+                require_arg "$1" $#
                 KERNEL_TYPE="$2"
                 shift 2
                 ;;
             --version)
+                require_arg "$1" $#
                 RELEASE_VERSION="$2"
                 shift 2
                 ;;
             --binary)
+                require_arg "$1" $#
                 BINARY_SOURCE="$2"
                 shift 2
                 ;;
             --xbctl-binary)
+                require_arg "$1" $#
                 CLI_BINARY_SOURCE="$2"
                 shift 2
                 ;;
             --health-port)
+                require_arg "$1" $#
                 HEALTH_PORT="$2"
                 shift 2
                 ;;
             --gomemlimit)
+                require_arg "$1" $#
                 RUNTIME_GOMEMLIMIT="$2"
                 shift 2
                 ;;
             --gogc)
+                require_arg "$1" $#
                 RUNTIME_GOGC="$2"
                 shift 2
                 ;;
@@ -275,7 +341,7 @@ parse_args() {
                 shift
                 ;;
             --purge)
-                PURGE=1
+                # Always performs complete uninstall; accepted for compatibility.
                 shift
                 ;;
             --yes|-y)
@@ -295,6 +361,9 @@ parse_args() {
 
     if [ ${#positional[@]} -gt 0 ] && [ "$ACTION" = "install" ]; then
         ACTION="${positional[0]}"
+        if [ "$ACTION" = "update" ]; then
+            ACTION="upgrade"
+        fi
     fi
 
     case "$KERNEL_TYPE" in
@@ -380,6 +449,9 @@ run_with_retry() {
 }
 
 install_dependencies() {
+    if [ "$ACTION" = "upgrade" ] && command -v curl >/dev/null 2>&1; then
+        return 0
+    fi
     case "$OS" in
         ubuntu|debian)
             DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
@@ -458,10 +530,6 @@ detect_current_state() {
     else
         CURRENT_STATE="partial"
     fi
-}
-
-require_reconfigure_confirmation() {
-    return
 }
 
 select_binary_source() {
@@ -557,7 +625,7 @@ stage_xbctl() {
         fi
     fi
     chmod +x "$staged"
-    if ! "$staged" version > /dev/null 2>&1; then
+    if ! "$staged" version >/dev/null 2>&1; then
         log_error "Downloaded xbctl failed version check"
         exit 1
     fi
@@ -673,14 +741,14 @@ install_staged_files() {
     install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
     install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
     install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"
-    if [ -f "$0" ] && [ "$(realpath "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
+    if [ -f "$0" ] && [ "$(realpath "$0" 2>/dev/null || echo "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
         install -m 755 "$0" "$INSTALLER_COPY_PATH"
     fi
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
     ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
 }
 
 wait_for_health() {
@@ -731,7 +799,6 @@ start_service() {
 perform_install() {
     validate_install_request
     detect_current_state
-    require_reconfigure_confirmation
     TMP_DIR=$(mktemp -d)
     ensure_dirs
     stage_binary
@@ -749,34 +816,125 @@ perform_install() {
     if [ "$HEALTH_ENABLED" -eq 1 ]; then
         log_info "Health: http://127.0.0.1:${HEALTH_PORT}/healthz"
     fi
-    log_info "CLI: ${CLI_PATH}  (run '${CLI_PATH} list' if xbctl is not in PATH)"
+    log_info "Management CLI: xbctl (status | uninstall | upgrade | restart)"
 }
 
-validate_existing_config_with_staged() {
-    if [ ! -f "$CONFIG_FILE" ]; then
+discover_legacy_node_configs() {
+    LEGACY_CONFIGS=()
+    local d name
+    for d in "${INSTALL_ROOT}"/*; do
+        [ -d "$d" ] || continue
+        name=$(basename "$d")
+        case "$name" in
+            backups|instances|.*) continue ;;
+        esac
+        if [ -f "${d}/config.yml" ]; then
+            LEGACY_CONFIGS+=("${d}/config.yml")
+        fi
+    done
+}
+
+discover_xboard_systemd_units() {
+    local units=()
+    local line unit f base
+    if command -v systemctl >/dev/null 2>&1; then
+        while IFS= read -r line; do
+            unit=$(printf '%s\n' "$line" | awk '{print $1}')
+            case "$unit" in
+                xboard-node*.service) units+=("$unit") ;;
+            esac
+        done < <(
+            systemctl list-units --all --no-legend --plain 'xboard-node*' 2>/dev/null || true
+            systemctl list-unit-files --no-legend --plain 'xboard-node*' 2>/dev/null || true
+        )
+    fi
+    local scan_dir
+    for scan_dir in \
+        /etc/systemd/system \
+        /etc/systemd/system/multi-user.target.wants \
+        /lib/systemd/system \
+        /usr/lib/systemd/system; do
+        [ -d "$scan_dir" ] || continue
+        for f in "${scan_dir}"/xboard-node*.service; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            base=$(basename "$f")
+            units+=("$base")
+        done
+    done
+    if [ "${#units[@]}" -gt 0 ]; then
+        printf '%s\n' "${units[@]}" | sort -u
+    fi
+}
+
+is_safe_custom_cleanup_path() {
+    local p="$1"
+    p="${p#"${p%%[![:space:]]*}"}"
+    p="${p%"${p##*[![:space:]]}"}"
+    case "$p" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    while [ "$p" != "/" ] && [[ "$p" == */ ]]; do
+        p="${p%/}"
+    done
+    if [ "$p" = "$INSTALL_ROOT" ] || [[ "$p" == "${INSTALL_ROOT}/"* ]]; then
+        return 1
+    fi
+    local lower
+    lower=$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        *xboard-node*) ;;
+        *) return 1 ;;
+    esac
+    case "$p" in
+        /|/etc|/usr|/var|/var/log|/var/lib|/var/cache|/run|/tmp|/home|/root|/opt) return 1 ;;
+    esac
+    return 0
+}
+
+collect_custom_cleanup_paths_from_file() {
+    local cfg="$1"
+    [ -f "$cfg" ] || return 0
+    local found_via_cli=0
+    if [ -x "$CLI_PATH" ]; then
+        local out
+        if out=$("$CLI_PATH" config cleanup-paths --config "$cfg" 2>/dev/null); then
+            found_via_cli=1
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out"
+            fi
+        fi
+    fi
+    if [ "$found_via_cli" -eq 0 ]; then
+        # Safe fallback when an older xbctl binary lacks `config cleanup-paths`.
+        local val
+        while IFS= read -r val; do
+            val=$(printf '%s' "$val" | sed -E 's/#.*$//; s/^[[:space:]]*["'\'']?//; s/["'\'']?[[:space:]]*$//')
+            if is_safe_custom_cleanup_path "$val"; then
+                printf '%s\n' "$val"
+            fi
+        done < <(grep -E '^[[:space:]]*(config_dir|geo_data_dir|cert_dir|output)[[:space:]]*:' "$cfg" 2>/dev/null | sed -E 's/^[^:]+:[[:space:]]*//' || true)
+    fi
+}
+
+validate_config_with_staged() {
+    local cfg="$1"
+    if [ ! -f "$cfg" ]; then
         return 0
     fi
-    log_step "Validating existing config with new binary"
-    if ! (
-        set -a
-        # shellcheck disable=SC1090
-        [ -f "$CREDENTIALS_FILE" ] && . "$CREDENTIALS_FILE"
-        set +a
-        "$TMP_DIR/xboard-node" -c "$CONFIG_FILE" -t
-    ); then
-        log_error "Existing config failed validation with the new binary"
+    log_step "Validating config with new binary: ${cfg}"
+    if ! "$TMP_DIR/xbctl" config validate --binary "$TMP_DIR/xboard-node" --config "$cfg" --credentials "$CREDENTIALS_FILE"; then
+        log_error "Config failed validation with the new binary: ${cfg}"
         return 1
     fi
 }
 
 migrate_legacy_kernel_in_config() {
-    if [ ! -f "$CONFIG_FILE" ]; then
+    local cfg="${1:-$CONFIG_FILE}"
+    if [ ! -f "$cfg" ]; then
         return 0
     fi
-    if grep -Eq '^[[:space:]]*type:[[:space:]]*["'\'']?(auto|singbox|sing-box|xray-core)["'\'']?[[:space:]]*$' "$CONFIG_FILE"; then
-        log_warn "Migrating legacy kernel.type to xray in ${CONFIG_FILE}"
-        sed -E -i 's/^([[:space:]]*type:[[:space:]]*)["'\'']?(auto|singbox|sing-box|xray-core)["'\'']?[[:space:]]*$/\1xray/' "$CONFIG_FILE"
-    fi
+    "$TMP_DIR/xbctl" config migrate-kernel --config "$cfg"
 }
 
 atomic_install_binary() {
@@ -787,22 +945,132 @@ atomic_install_binary() {
     mv -f "$tmp_dst" "$dst"
 }
 
-perform_upgrade() {
-    detect_current_state
-    if [ "$CURRENT_STATE" = "fresh" ]; then
-        log_warn "No existing install found; falling back to install"
-        perform_install
-        return
+prune_old_backups() {
+    local keep="${1:-3}"
+    [ -d "$BACKUP_DIR" ] || return 0
+    local dirs=()
+    local d
+    while IFS= read -r d; do
+        [ -n "$d" ] && dirs+=("$d")
+    done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r || true)
+    local total="${#dirs[@]}"
+    if [ "$total" -le "$keep" ]; then
+        return 0
     fi
+    local i
+    for ((i = keep; i < total; i++)); do
+        rm -rf "${dirs[$i]}" 2>/dev/null || true
+    done
+}
+
+wait_for_unit_active() {
+    local unit="$1"
+    local attempt=0
+    local max_attempts=30
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        local st
+        st=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
+        if [ "$st" = "active" ] && [ "$attempt" -ge 4 ]; then
+            return 0
+        fi
+        if [ "$attempt" -ge 4 ] && { [ "$st" = "failed" ] || [ "$st" = "inactive" ]; }; then
+            return 1
+        fi
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    [ "$(systemctl is-active "$unit" 2>/dev/null || echo inactive)" = "active" ]
+}
+
+perform_legacy_template_upgrade() {
+    local old_ver="$1"
+    LEGACY_UPGRADE=1
+    LEGACY_RESTART_UNITS=()
+
+    log_step "Detected legacy template deployment (${#LEGACY_CONFIGS[@]} node config(s)); upgrading binaries and restarting xboard-node@* units"
     TMP_DIR=$(mktemp -d)
     ensure_dirs
     stage_binary
     stage_xbctl
-    load_health_port_from_config "$CONFIG_FILE"
+
+    BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BACKUP_PATH/legacy"
+    if [ -x "$BINARY_PATH" ]; then
+        cp "$BINARY_PATH" "$BACKUP_PATH/xboard-node"
+    fi
+    if [ -x "$CLI_PATH" ]; then
+        cp "$CLI_PATH" "$BACKUP_PATH/xbctl"
+    fi
+    local cfg nid
+    for cfg in "${LEGACY_CONFIGS[@]}"; do
+        nid=$(basename "$(dirname "$cfg")")
+        mkdir -p "$BACKUP_PATH/legacy/${nid}"
+        cp "$cfg" "$BACKUP_PATH/legacy/${nid}/config.yml"
+    done
+
+    for cfg in "${LEGACY_CONFIGS[@]}"; do
+        migrate_legacy_kernel_in_config "$cfg"
+        validate_config_with_staged "$cfg"
+    done
+
+    atomic_install_binary "$TMP_DIR/xboard-node" "$BINARY_PATH"
+    atomic_install_binary "$TMP_DIR/xbctl" "$CLI_PATH"
+    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+
+    local unit st
+    for cfg in "${LEGACY_CONFIGS[@]}"; do
+        nid=$(basename "$(dirname "$cfg")")
+        unit="xboard-node@${nid}.service"
+        st=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
+        if [ "$st" = "active" ] || [ "$st" = "activating" ] || [ "$st" = "failed" ] || systemctl is-enabled "$unit" >/dev/null 2>&1; then
+            LEGACY_RESTART_UNITS+=("$unit")
+        fi
+    done
+
+    for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
+        log_step "Restarting ${unit}"
+        systemctl restart "$unit"
+        if ! wait_for_unit_active "$unit"; then
+            log_error "Upgrade check failed for ${unit}"
+            journalctl -u "$unit" -n 20 --no-pager 2>/dev/null || true
+            return 1
+        fi
+    done
+
+    local new_ver
+    new_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
+    prune_old_backups 3
+    log_info "Upgrade succeeded (${old_ver} -> ${new_ver})"
+}
+
+perform_upgrade() {
+    detect_current_state
+    discover_legacy_node_configs
+
+    local old_ver="unknown"
+    if [ -x "$BINARY_PATH" ]; then
+        old_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
+    fi
+
+    if [ ! -f "$CONFIG_FILE" ]; then
+        if [ "${#LEGACY_CONFIGS[@]}" -gt 0 ]; then
+            perform_legacy_template_upgrade "$old_ver"
+            return
+        fi
+        log_error "No existing Xboard-Node configuration found at ${CONFIG_FILE}; please install first"
+        exit 1
+    fi
+
+    log_info "Upgrading Xboard-Node (current: ${old_ver})"
+    TMP_DIR=$(mktemp -d)
+    ensure_dirs
+    stage_binary
+    stage_xbctl
     render_service
     backup_existing_state
-    migrate_legacy_kernel_in_config
-    validate_existing_config_with_staged
+    migrate_legacy_kernel_in_config "$CONFIG_FILE"
+    validate_config_with_staged "$CONFIG_FILE"
+    load_health_port_from_config "$CONFIG_FILE"
 
     atomic_install_binary "$TMP_DIR/xboard-node" "$BINARY_PATH"
     atomic_install_binary "$TMP_DIR/xbctl" "$CLI_PATH"
@@ -820,13 +1088,28 @@ perform_upgrade() {
         return 1
     fi
 
-    # Refresh install-meta.json version if present
     local new_ver
     new_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
-    if [ -f "$INSTALL_META" ]; then
-        sed -E -i "s/\"version\":[[:space:]]*\"[^\"]*\"/\"version\": \"${new_ver//\//\\/}\"/" "$INSTALL_META" || true
+    "$CLI_PATH" config sync-meta --config "$CONFIG_FILE" --meta "$INSTALL_META" --version "$new_ver" >/dev/null 2>&1 || true
+    prune_old_backups 3
+    log_info "Upgrade succeeded (${old_ver} -> ${new_ver})"
+}
+
+perform_restart() {
+    ensure_systemd
+    if [ ! -f "$SERVICE_PATH" ] && ! systemctl list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
+        log_error "Service ${SERVICE_NAME} is not installed"
+        exit 1
     fi
-    log_info "Upgrade succeeded (${new_ver})"
+    load_health_port_from_config "$CONFIG_FILE"
+    log_step "Restarting ${SERVICE_NAME}"
+    systemctl restart "$SERVICE_NAME"
+    if ! wait_for_health; then
+        log_error "Restart health check failed"
+        show_recent_logs
+        exit 1
+    fi
+    log_info "Restart succeeded"
 }
 
 confirm_uninstall() {
@@ -834,31 +1117,82 @@ confirm_uninstall() {
     log_info "Detected xboard-node installation:"
     if command -v systemctl >/dev/null 2>&1; then
         echo "  service: $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive)"
+        local u
+        while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            if [ "$u" != "$SERVICE_NAME" ] && [ "$u" != "$TEMPLATE_SERVICE_NAME" ]; then
+                echo "  legacy:  ${u} ($(systemctl is-active "$u" 2>/dev/null || echo inactive))"
+            fi
+        done < <(discover_xboard_systemd_units)
     fi
-    if [ -x "$CLI_PATH" ]; then
-        "$CLI_PATH" list 2>/dev/null || true
-    elif [ -f "$CONFIG_FILE" ]; then
+    if [ -f "$CONFIG_FILE" ]; then
         echo "  config:  ${CONFIG_FILE}"
     fi
+    discover_legacy_node_configs
+    local cfg
+    for cfg in ${LEGACY_CONFIGS[@]+"${LEGACY_CONFIGS[@]}"}; do
+        echo "  legacy-config: ${cfg}"
+    done
 
     if [ "$YES" -eq 1 ]; then
         return
     fi
     echo
-    read -r -p "Proceed with uninstall? [y/N]: " answer
+    local answer=""
+    read_prompt "Completely remove Xboard-Node (service, binaries, configs, credentials, certs & data)? [y/N]: " answer
     if ! [[ "$answer" =~ ^[Yy]$ ]]; then
         log_warn "Uninstall cancelled"
         exit 0
     fi
-    if [ "$PURGE" -eq 0 ]; then
-        read -r -p "Also completely purge configs, credentials, certs, and runtime data? [y/N]: " purge_ans
-        if [[ "$purge_ans" =~ ^[Yy]$ ]]; then
-            PURGE=1
+}
+
+find_xboard_node_pids() {
+    local pid_dir pid comm exe base
+    for pid_dir in /proc/[0-9]*; do
+        [ -d "$pid_dir" ] || continue
+        pid=$(basename "$pid_dir")
+        [ "$pid" = "$$" ] && continue
+        comm=$(cat "${pid_dir}/comm" 2>/dev/null || true)
+        if [ "$comm" = "$APP_NAME" ]; then
+            printf '%s\n' "$pid"
+            continue
         fi
-    fi
+        exe=$(readlink "${pid_dir}/exe" 2>/dev/null || true)
+        exe="${exe% (deleted)}"
+        base=$(basename "$exe" 2>/dev/null || true)
+        if [ "$base" = "$APP_NAME" ]; then
+            printf '%s\n' "$pid"
+        fi
+    done
 }
 
 terminate_lingering_processes() {
+    if [ -d /proc ]; then
+        local pids=()
+        local p
+        while IFS= read -r p; do
+            [ -n "$p" ] && pids+=("$p")
+        done < <(find_xboard_node_pids)
+        if [ "${#pids[@]}" -eq 0 ]; then
+            return
+        fi
+        kill -TERM "${pids[@]}" 2>/dev/null || true
+        local waited=0
+        while [ "$waited" -lt 15 ]; do
+            local remaining
+            remaining=$(find_xboard_node_pids)
+            if [ -z "$remaining" ]; then
+                return
+            fi
+            sleep 0.2
+            waited=$((waited + 1))
+        done
+        while IFS= read -r p; do
+            [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+        done < <(find_xboard_node_pids)
+        return
+    fi
+
     if ! command -v pkill >/dev/null 2>&1; then
         return
     fi
@@ -879,24 +1213,74 @@ terminate_lingering_processes() {
 perform_uninstall() {
     confirm_uninstall
 
+    # Collect safe custom cleanup paths before removing /etc/xboard-node and xbctl.
+    local custom_paths=()
+    local p cfg
+    if [ -f "$CONFIG_FILE" ]; then
+        while IFS= read -r p; do
+            [ -n "$p" ] && custom_paths+=("$p")
+        done < <(collect_custom_cleanup_paths_from_file "$CONFIG_FILE")
+    fi
+    for cfg in ${LEGACY_CONFIGS[@]+"${LEGACY_CONFIGS[@]}"}; do
+        while IFS= read -r p; do
+            [ -n "$p" ] && custom_paths+=("$p")
+        done < <(collect_custom_cleanup_paths_from_file "$cfg")
+    done
+
+    # Clean up legacy docker-compose deployment containers if present.
+    if [ -f "${INSTALL_ROOT}/docker-compose.yml" ] && command -v docker >/dev/null 2>&1; then
+        local nid
+        for cfg in ${LEGACY_CONFIGS[@]+"${LEGACY_CONFIGS[@]}"}; do
+            nid=$(basename "$(dirname "$cfg")")
+            [ -n "$nid" ] && docker rm -f "xboard-node-${nid}" >/dev/null 2>&1 || true
+        done
+    fi
+
+    # Discover all systemd units (main + legacy template/instantiated units) before removing files.
+    local units=()
+    local unit
+    while IFS= read -r unit; do
+        [ -n "$unit" ] && units+=("$unit")
+    done < <(discover_xboard_systemd_units)
+
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        for unit in ${units[@]+"${units[@]}"}; do
+            if [ "$unit" != "$TEMPLATE_SERVICE_NAME" ]; then
+                systemctl stop "$unit" >/dev/null 2>&1 || true
+            fi
+            systemctl disable "$unit" >/dev/null 2>&1 || true
+        done
     fi
 
     terminate_lingering_processes
 
-    rm -f \
-        "$SERVICE_PATH" \
-        "/lib/systemd/system/${SERVICE_NAME}" \
-        "/usr/lib/systemd/system/${SERVICE_NAME}" \
-        "/etc/systemd/system/multi-user.target.wants/${SERVICE_NAME}" \
-        2>/dev/null || true
-    rm -rf "/etc/systemd/system/${SERVICE_NAME}.d" 2>/dev/null || true
+    local scan_dir entry
+    for scan_dir in \
+        /etc/systemd/system \
+        /etc/systemd/system/multi-user.target.wants \
+        /lib/systemd/system \
+        /usr/lib/systemd/system; do
+        [ -d "$scan_dir" ] || continue
+        for entry in "${scan_dir}"/xboard-node*.service "${scan_dir}"/xboard-node*.service.bak; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            rm -f "$entry" 2>/dev/null || true
+        done
+        for entry in "${scan_dir}"/xboard-node*.service.d; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            rm -rf "$entry" 2>/dev/null || true
+        done
+    done
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
+        for unit in ${units[@]+"${units[@]}"}; do
+            if [ "$unit" != "$TEMPLATE_SERVICE_NAME" ]; then
+                systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+            fi
+        done
         systemctl reset-failed >/dev/null 2>&1 || true
     fi
 
@@ -913,42 +1297,42 @@ perform_uninstall() {
         "/usr/bin/xbctl" \
         2>/dev/null || true
 
-    if [ "$PURGE" -eq 1 ]; then
-        for dir in "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}"; do
-            if [ -e "$dir" ]; then
-                rm -rf "$dir"
-                log_info "Removed ${dir}"
-            fi
-        done
-    else
-        rm -f "$INSTALL_META"
-        log_info "Config preserved under ${INSTALL_ROOT} (re-run with --purge to remove everything)"
-    fi
+    local dir
+    for dir in "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}" ${custom_paths[@]+"${custom_paths[@]}"}; do
+        if [ -n "$dir" ] && { [ -e "$dir" ] || [ -L "$dir" ]; }; then
+            rm -rf "$dir"
+            log_info "Removed ${dir}"
+        fi
+    done
+
     log_info "Uninstall complete"
 }
 
 perform_status() {
+    if [ -x "$CLI_PATH" ]; then
+        "$CLI_PATH" status
+        return
+    fi
+
     detect_current_state
     echo
-    echo -e "${BOLD}xboard-node install status${NC}"
+    echo -e "${BOLD}xboard-node status${NC}"
     echo "  state:   ${CURRENT_STATE}"
-    if [ -f "$INSTALL_META" ]; then
-        echo "  meta:    ${INSTALL_META}"
-        if [ -x "$CLI_PATH" ]; then
-            "$CLI_PATH" list 2>/dev/null || true
-        else
-            # Simple key extraction from JSON (no Python needed)
-            local val
-            for key in config_mode version latest_instance_id instance_count updated_at; do
-                val=$(sed -n "s/.*\"${key}\": *\"\{0,1\}\([^\"]*\)\"\{0,1\}.*/\1/p" "$INSTALL_META" | head -1)
-                val="${val%,}"  # strip trailing comma from numeric JSON values
-                [ -n "$val" ] && echo "  ${key}: ${val}"
-            done
-        fi
-    fi
     if [ -f "$SERVICE_PATH" ]; then
-        echo "  service: ${SERVICE_NAME}"
-        systemctl status "$SERVICE_NAME" --no-pager || true
+        echo "  service: $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive)"
+    fi
+    echo
+    echo "Latest 20 xray logs:"
+    if command -v journalctl >/dev/null 2>&1; then
+        local logs
+        logs=$(journalctl -u "$SERVICE_NAME" --no-pager -o cat -n 500 2>/dev/null | grep -E '^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -n 20 || true)
+        if [ -n "$logs" ]; then
+            printf '%s\n' "$logs"
+        else
+            echo "  (no xray logs yet)"
+        fi
+    else
+        echo "  (journalctl unavailable)"
     fi
 }
 
@@ -967,6 +1351,11 @@ main() {
         uninstall)
             check_root
             perform_uninstall
+            exit 0
+            ;;
+        restart)
+            check_root
+            perform_restart
             exit 0
             ;;
     esac

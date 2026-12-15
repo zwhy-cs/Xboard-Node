@@ -1,9 +1,9 @@
 package xray
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +12,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/xtls/xray-core/app/proxyman"
+	xrayCore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 var testKernelCfg = config.KernelConfig{
@@ -84,26 +88,13 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
+func TestBuildConfig_SupportedProtocols_ValidJSON(t *testing.T) {
 	protocols := []struct {
 		name string
 		nc   panel.NodeConfig
 	}{
 		{
-			name: "vmess",
-			nc: panel.NodeConfig{
-				Protocol:   "vmess",
-				ServerPort: 10086,
-				Network:    "ws",
-				TLS:        1,
-				NetworkSettings: map[string]interface{}{
-					"path": "/vmess",
-					"host": "example.com",
-				},
-			},
-		},
-		{
-			name: "vless",
+			name: "vless-reality",
 			nc: panel.NodeConfig{
 				Protocol:   "vless",
 				ServerPort: 443,
@@ -115,19 +106,6 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 					"short_id":    "abcd",
 					"server_name": "www.example.com",
 					"dest":        "www.example.com:443",
-				},
-			},
-		},
-		{
-			name: "trojan",
-			nc: panel.NodeConfig{
-				Protocol:   "trojan",
-				ServerPort: 443,
-				Network:    "grpc",
-				TLS:        1,
-				ServerName: "example.com",
-				NetworkSettings: map[string]interface{}{
-					"service_name": "trojan-grpc",
 				},
 			},
 		},
@@ -148,25 +126,11 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 				ServerKey:  "test-server-key",
 			},
 		},
-		{
-			name: "socks",
-			nc: panel.NodeConfig{
-				Protocol:   "socks",
-				ServerPort: 1080,
-			},
-		},
-		{
-			name: "http",
-			nc: panel.NodeConfig{
-				Protocol:   "http",
-				ServerPort: 8080,
-			},
-		},
 	}
 
 	for _, tc := range protocols {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers, kernel.TLSCert{})
 
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -194,37 +158,59 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_VMess_Users(t *testing.T) {
+func TestBuildConfig_RejectsUnsupportedProtocolsAndNonRealityVLESS(t *testing.T) {
+	unsupported := []panel.NodeConfig{
+		{Protocol: "vmess", ServerPort: 10086},
+		{Protocol: "trojan", ServerPort: 443, TLS: 1},
+		{Protocol: "hysteria", Version: 2, ServerPort: 8443},
+		{Protocol: "socks", ServerPort: 1080},
+		{Protocol: "http", ServerPort: 8080},
+		{Protocol: "vless", ServerPort: 443, TLS: 0},
+		{Protocol: "vless", ServerPort: 443, TLS: 1},
+	}
+	for _, nc := range unsupported {
+		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		if _, ok := cfg["inbounds"]; ok {
+			t.Errorf("expected no inbound for unsupported protocol=%s tls=%d", nc.Protocol, nc.TLS)
+		}
+	}
+}
+
+func TestBuildConfig_OutboundProxyTagUsesDialerProxy(t *testing.T) {
 	nc := panel.NodeConfig{
-		Protocol:   "vmess",
-		ServerPort: 10086,
+		Protocol:   "shadowsocks",
+		ServerPort: 8388,
+		Cipher:     "aes-128-gcm",
+		CustomOutbounds: []panel.OutboundConfig{
+			{
+				Tag:      "relay",
+				Protocol: "socks",
+				Settings: map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": 1080}}},
+				ProxyTag: "direct",
+			},
+		},
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
-
-	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
-
-	inbounds := parsed["inbounds"].([]interface{})
-	ib := inbounds[0].(map[string]interface{})
-
-	if ib["protocol"] != "vmess" {
-		t.Errorf("expected protocol vmess, got %v", ib["protocol"])
+	outbounds := cfg["outbounds"].([]M)
+	var relay M
+	for _, ob := range outbounds {
+		if ob["tag"] == "relay" {
+			relay = ob
+		}
 	}
-
-	settings := ib["settings"].(map[string]interface{})
-	clients := settings["clients"].([]interface{})
-
-	if len(clients) != 2 {
-		t.Fatalf("expected 2 clients, got %d", len(clients))
+	if relay == nil {
+		t.Fatal("missing relay outbound")
 	}
-
-	c1 := clients[0].(map[string]interface{})
-	if c1["email"] != "user@1" {
-		t.Errorf("expected email user@1, got %v", c1["email"])
+	if _, hasRemoved := relay["proxySettings"]; hasRemoved {
+		t.Fatalf("proxySettings was removed in xray-core v26.11+, must not be emitted: %v", relay)
 	}
-	if c1["id"] != "279d4f89-3a2c-488d-a67c-2d39a72acdde" {
-		t.Errorf("unexpected UUID: %v", c1["id"])
+	ss, ok := relay["streamSettings"].(M)
+	if !ok {
+		t.Fatalf("expected streamSettings on chained outbound, got %v", relay)
+	}
+	sockopt, ok := ss["sockopt"].(M)
+	if !ok || sockopt["dialerProxy"] != "direct" {
+		t.Fatalf("expected streamSettings.sockopt.dialerProxy=direct, got %v", ss)
 	}
 }
 
@@ -414,8 +400,9 @@ func TestBuildConfig_LogLevel(t *testing.T) {
 
 func TestBuildConfig_StatsEnabled(t *testing.T) {
 	nc := panel.NodeConfig{
-		Protocol:   "vmess",
+		Protocol:   "shadowsocks",
 		ServerPort: 10086,
+		Cipher:     "aes-128-gcm",
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
@@ -499,38 +486,6 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_SocksAccountsAndTLS(t *testing.T) {
-	nc := panel.NodeConfig{
-		Protocol:   "socks",
-		ServerPort: 1080,
-		TLS:        1,
-		ServerName: "socks.example.com",
-	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	data, _ := json.Marshal(cfg)
-
-	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
-
-	inbounds := parsed["inbounds"].([]interface{})
-	ib := inbounds[0].(map[string]interface{})
-	settings := ib["settings"].(map[string]interface{})
-	accounts := settings["accounts"].([]interface{})
-
-	if len(accounts) == 0 {
-		t.Fatal("no accounts in socks config")
-	}
-
-	a1 := accounts[0].(map[string]interface{})
-	if a1["user"] != testUsers[0].UUID || a1["pass"] != testUsers[0].UUID {
-		t.Errorf("expected user/pass %s for socks account, got %v", testUsers[0].UUID, a1)
-	}
-	ss := ib["streamSettings"].(map[string]interface{})
-	if ss["security"] != "tls" {
-		t.Errorf("expected tls security for socks when TLS=1, got %v", ss["security"])
-	}
-}
-
 func TestBuildConfig_RealityServerPort(t *testing.T) {
 	nc := panel.NodeConfig{
 		Protocol:   "vless",
@@ -557,80 +512,11 @@ func TestBuildConfig_RealityServerPort(t *testing.T) {
 	if len(sids) != 2 || sids[0] != "abcd" || sids[1] != "1234" {
 		t.Fatalf("reality shortIds = %v, want [abcd 1234]", sids)
 	}
-	// Verify sockopt.reusePort was preserved
-	sockopt := ss["sockopt"].(M)
-	if sockopt["reusePort"] != true {
-		t.Fatalf("expected sockopt.reusePort=true to be preserved, got %v", sockopt)
-	}
-}
-
-func TestBuildConfig_Hysteria2SalamanderAndECH(t *testing.T) {
-	rawECH := []byte{0x01, 0x02, 0x03, 0x04}
-	echPEM := string(pem.EncodeToMemory(&pem.Block{Type: "ECH KEYS", Bytes: rawECH}))
-
-	nc := panel.NodeConfig{
-		Protocol:     "hysteria",
-		Version:      2,
-		ServerPort:   8443,
-		UpMbps:       100,
-		DownMbps:     200,
-		Obfs:         "salamander",
-		ObfsPassword: "secret-obfs-password",
-		ServerName:   "hy2.example.com",
-		TLSSettings: map[string]interface{}{
-			"server_name": "hy2.example.com",
-			"ech": map[string]interface{}{
-				"enabled": true,
-				"key":     echPEM,
-			},
-		},
-	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	inbounds := cfg["inbounds"].([]M)
-	ib := inbounds[0]
-	settings := ib["settings"].(M)
-	if settings["version"] != 2 {
-		t.Fatalf("hysteria settings.version = %v, want 2", settings["version"])
-	}
-	ss := ib["streamSettings"].(M)
-	fm, ok := ss["finalmask"].(M)
-	if !ok {
-		t.Fatalf("expected lowercase finalmask key in streamSettings, got keys: %v", ss)
-	}
-	udpMasks := fm["udp"].([]M)
-	if len(udpMasks) != 1 || udpMasks[0]["type"] != "salamander" {
-		t.Fatalf("unexpected finalmask.udp: %v", udpMasks)
-	}
-	maskSettings := udpMasks[0]["settings"].(M)
-	if maskSettings["password"] != "secret-obfs-password" {
-		t.Fatalf("unexpected salamander password: %v", maskSettings["password"])
-	}
-	qp := fm["quicParams"].(M)
-	if qp["brutalUp"] != "100 mbps" || qp["brutalDown"] != "200 mbps" {
-		t.Fatalf("unexpected quicParams: %v", qp)
-	}
-	tlsSettings := ss["tlsSettings"].(M)
-	if tlsSettings["serverName"] != "hy2.example.com" {
-		t.Fatalf("hysteria tls serverName = %v, want hy2.example.com", tlsSettings["serverName"])
-	}
-	if tlsSettings["echServerKeys"] != base64.StdEncoding.EncodeToString(rawECH) {
-		t.Fatalf("hysteria tls echServerKeys = %v", tlsSettings["echServerKeys"])
-	}
-	sockopt := ss["sockopt"].(M)
-	if sockopt["reusePort"] != true {
-		t.Fatalf("expected hysteria sockopt.reusePort=true, got %v", sockopt)
-	}
-}
-
-func TestBuildConfig_TrojanDoesNotMutateNodeSpec(t *testing.T) {
-	spec := testNodeSpec(&panel.NodeConfig{
-		Protocol:   "trojan",
-		ServerPort: 443,
-		TLS:        0,
-	})
-	_ = buildConfig(testKernelCfg, spec, testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	if spec.TLS != 0 {
-		t.Fatalf("buildTrojan mutated input NodeSpec.TLS from 0 to %d", spec.TLS)
+	// Unsupported upstream sockopt.reusePort should not be injected.
+	if sockopt, ok := ss["sockopt"].(M); ok {
+		if _, exists := sockopt["reusePort"]; exists {
+			t.Fatalf("unexpected unsupported sockopt.reusePort in streamSettings: %v", sockopt)
+		}
 	}
 }
 
@@ -683,68 +569,15 @@ func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
 	}
 }
 
-func TestEchPEMToBase64(t *testing.T) {
-	// Valid ECH KEYS PEM
-	rawBytes := []byte{0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x03, 0xCA, 0xFE, 0x00}
-	pemBlock := &pem.Block{Type: "ECH KEYS", Bytes: rawBytes}
-	pemStr := string(pem.EncodeToMemory(pemBlock))
-
-	result := echPEMToBase64([]byte(pemStr))
-	expected := base64.StdEncoding.EncodeToString(rawBytes)
-	if result != expected {
-		t.Errorf("echPEMToBase64 got %q, want %q", result, expected)
-	}
-
-	// Wrong PEM type should return empty
-	wrongBlock := &pem.Block{Type: "ECH CONFIGS", Bytes: rawBytes}
-	wrongPEM := string(pem.EncodeToMemory(wrongBlock))
-	if got := echPEMToBase64([]byte(wrongPEM)); got != "" {
-		t.Errorf("echPEMToBase64 should reject ECH CONFIGS, got %q", got)
-	}
-
-	// Invalid PEM should return empty
-	if got := echPEMToBase64([]byte("-----BEGIN GARBAGE-----\nwhat\n-----END GARBAGE-----")); got != "" {
-		t.Errorf("echPEMToBase64 should reject invalid PEM, got %q", got)
-	}
-
-	// Raw base64 passthrough
-	raw := "AAQDQKDIAAMD"
-	if got := echPEMToBase64([]byte(raw)); got != raw {
-		t.Errorf("echPEMToBase64 raw passthrough: got %q, want %q", got, raw)
-	}
-}
-
-func TestExtractECHServerKeys(t *testing.T) {
-	rawBytes := []byte{0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x03, 0xCA, 0xFE, 0x00}
-	pemBlock := &pem.Block{Type: "ECH KEYS", Bytes: rawBytes}
-	pemStr := string(pem.EncodeToMemory(pemBlock))
-
-	tests := []struct {
-		name   string
-		tls    map[string]interface{}
-		expect string
-	}{
-		{"no ech", map[string]interface{}{}, ""},
-		{"disabled", map[string]interface{}{"ech": map[string]interface{}{"enabled": false, "key": pemStr}}, ""},
-		{"enabled with key", map[string]interface{}{"ech": map[string]interface{}{"enabled": true, "key": pemStr}}, base64.StdEncoding.EncodeToString(rawBytes)},
-		{"enabled no key", map[string]interface{}{"ech": map[string]interface{}{"enabled": true}}, ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractECHServerKeys(tt.tls)
-			if got != tt.expect {
-				t.Errorf("got %q, want %q", got, tt.expect)
-			}
-		})
-	}
-}
-
 func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 	dir := t.TempDir()
 	customPath := filepath.Join(dir, "custom.json")
 	customJSON := `{
 		"dns": {"servers": ["1.1.1.1"], "queryStrategy": "UseIP"},
-		"outbounds": [{"protocol": "freedom", "tag": "extra-direct", "settings": {"domainStrategy": "UseIPv6"}}]
+		"outbounds": [
+			{"protocol": "freedom", "tag": "extra-direct", "settings": {"domainStrategy": "UseIPv6"}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv6"}}},
+			{"protocol": "freedom", "tag": "extra-direct-2", "settings": {"targetStrategy": "UseIPv6"}}
+		]
 	}`
 	if err := os.WriteFile(customPath, []byte(customJSON), 0o644); err != nil {
 		t.Fatalf("write custom config: %v", err)
@@ -758,6 +591,11 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 	nc := panel.NodeConfig{
 		Protocol:   "vless",
 		ServerPort: 443,
+		TLS:        2,
+		TLSSettings: map[string]interface{}{
+			"private_key": "test-pk",
+			"server_name": "example.com",
+		},
 	}
 
 	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
@@ -783,9 +621,12 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 				if _, deprecated := settings["domainStrategy"]; deprecated {
 					t.Fatalf("freedom outbound %v should not keep deprecated settings.domainStrategy", ob["tag"])
 				}
+				if _, deprecated := settings["targetStrategy"]; deprecated {
+					t.Fatalf("freedom outbound %v should not keep deprecated settings.targetStrategy", ob["tag"])
+				}
 			}
 			ss, ok := ob["streamSettings"].(M)
-			if !ok {
+			if !ok || ss == nil {
 				t.Fatalf("freedom outbound %v missing streamSettings", ob["tag"])
 			}
 			sockopt, ok := ss["sockopt"].(M)
@@ -794,7 +635,87 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 			}
 		}
 	}
-	if checkedFreedom < 2 {
-		t.Fatalf("expected at least 2 freedom outbounds checked, got %d", checkedFreedom)
+	if checkedFreedom < 3 {
+		t.Fatalf("expected at least 3 freedom outbounds checked, got %d", checkedFreedom)
+	}
+}
+
+func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *testing.T) {
+	// Default (no routing rules, no proxy protocol): no sniffing, no empty/reusePort streamSettings.
+	nc := panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 8388,
+		Cipher:     "2022-blake3-aes-128-gcm",
+		ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+	}
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	ib := cfg["inbounds"].([]M)[0]
+
+	if _, hasSniffing := ib["sniffing"]; hasSniffing {
+		t.Fatalf("expected no sniffing when routing rules are empty, got %v", ib["sniffing"])
+	}
+	if _, hasSS := ib["streamSettings"]; hasSS {
+		t.Fatalf("expected no streamSettings for plain shadowsocks without proxy_protocol, got %v", ib["streamSettings"])
+	}
+
+	// Verify upstream xray-core v26.11.9 parses the generated SS2022 + Freedom ForceIPv4 config cleanly.
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal ss2022 config: %v", err)
+	}
+	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON))
+	if err != nil {
+		t.Fatalf("xray serial.LoadJSONConfig(ss2022) failed: %v", err)
+	}
+	var foundForceIPv4 bool
+	for _, ob := range pbCfg.Outbound {
+		if ob.Tag == "direct" && ob.SenderSettings != nil {
+			inst, err := ob.SenderSettings.GetInstance()
+			if err != nil {
+				t.Fatalf("decode direct outbound sender settings: %v", err)
+			}
+			sc, ok := inst.(*proxyman.SenderConfig)
+			if !ok {
+				t.Fatalf("direct outbound sender settings type = %T, want *proxyman.SenderConfig", inst)
+			}
+			if sc.StreamSettings == nil || sc.StreamSettings.SocketSettings == nil ||
+				sc.StreamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_FORCE_IP4 {
+				t.Fatalf("direct sockopt DomainStrategy = %+v, want FORCE_IP4", sc.StreamSettings)
+			}
+			foundForceIPv4 = true
+		}
+	}
+	if !foundForceIPv4 {
+		t.Fatalf("direct freedom outbound not found in parsed xray config")
+	}
+	xrayInst, err := xrayCore.New(pbCfg)
+	if err != nil {
+		t.Fatalf("xrayCore.New(ss2022) failed: %v", err)
+	}
+	_ = xrayInst.Close()
+
+	// With routing rules and proxy_protocol: sniffing enabled (routeOnly) and acceptProxyProtocol set.
+	ncWithRules := nc
+	ncWithRules.AcceptProxyProtocol = true
+	ncWithRules.Routes = []panel.RouteRule{
+		{ID: 1, Match: []string{"*.example.com"}, Action: "block"},
+	}
+	cfg2 := buildConfig(testKernelCfg, testNodeSpec(&ncWithRules), testUsers, kernel.TLSCert{})
+	ib2 := cfg2["inbounds"].([]M)[0]
+
+	sniff, ok := ib2["sniffing"].(M)
+	if !ok || sniff["enabled"] != true || sniff["routeOnly"] != true {
+		t.Fatalf("expected routeOnly sniffing when routing rules exist, got %v", ib2["sniffing"])
+	}
+	ss2, ok := ib2["streamSettings"].(M)
+	if !ok {
+		t.Fatalf("expected streamSettings when proxy_protocol is enabled")
+	}
+	sockopt2, ok := ss2["sockopt"].(M)
+	if !ok || sockopt2["acceptProxyProtocol"] != true {
+		t.Fatalf("expected acceptProxyProtocol=true, got %v", ss2)
+	}
+	if _, hasReuse := sockopt2["reusePort"]; hasReuse {
+		t.Fatalf("unexpected unsupported reusePort in sockopt: %v", sockopt2)
 	}
 }

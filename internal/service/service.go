@@ -1276,48 +1276,17 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 	return nil
 }
 
-func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
-	needsCert := false
+func validateTLSRequirements(spec *model.NodeSpec, _ kernel.TLSCert, kernelType string) error {
 	switch spec.Protocol {
-	case "hysteria":
-		needsCert = true
-	case "trojan":
+	case "vless":
 		if spec.TLS != 2 {
-			needsCert = true
+			return fmt.Errorf("protocol %q only supports REALITY (tls=2)", spec.Protocol)
 		}
-	}
-	if needsCert && !hasUsableTLSConfig(spec, tls) {
-		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
-	}
-	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec, kernelType); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func hasUsableTLSConfig(spec *model.NodeSpec, tls kernel.TLSCert) bool {
-	if tls.HasCert() {
-		return true
-	}
-	if spec == nil || spec.CertConfig == nil {
-		return false
-	}
-	mode := strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
-	switch mode {
-	case "self":
-		return true
-	case "content":
-		return strings.TrimSpace(spec.CertConfig.CertContent) != "" && strings.TrimSpace(spec.CertConfig.KeyContent) != ""
-	case "file":
-		return strings.TrimSpace(spec.CertConfig.CertFile) != "" && strings.TrimSpace(spec.CertConfig.KeyFile) != ""
-	case "http":
-		return strings.TrimSpace(spec.CertConfig.Domain) != ""
-	case "dns":
-		return strings.TrimSpace(spec.CertConfig.Domain) != "" && strings.TrimSpace(spec.CertConfig.DNSProvider) != ""
+		return validateRealityRequirements(spec, kernelType)
+	case "shadowsocks":
+		return nil
 	default:
-		return false
+		return fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", spec.Protocol)
 	}
 }
 
@@ -1346,13 +1315,35 @@ func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
 	privateKey := strings.TrimSpace(stringValue(spec.TLSSettings["private_key"]))
 	serverName := strings.TrimSpace(stringValue(spec.TLSSettings["server_name"]))
 	dest := strings.TrimSpace(stringValue(spec.TLSSettings["dest"]))
+	target := strings.TrimSpace(stringValue(spec.TLSSettings["target"]))
+	hasServerNames := hasNonEmptyStringSlice(spec.TLSSettings["server_names"])
 	if privateKey == "" {
 		return fmt.Errorf("reality tls requires tls_settings.private_key")
 	}
-	if serverName == "" && dest == "" {
+	if serverName == "" && !hasServerNames && dest == "" && target == "" {
 		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
 	}
 	return nil
+}
+
+func hasNonEmptyStringSlice(v any) bool {
+	switch items := v.(type) {
+	case string:
+		return strings.TrimSpace(items) != ""
+	case []string:
+		for _, item := range items {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range items {
+			if item != nil && strings.TrimSpace(fmt.Sprintf("%v", item)) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cfgKernelType(cfg *config.Config) string {

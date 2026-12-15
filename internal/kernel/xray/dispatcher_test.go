@@ -10,7 +10,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/proxy/trojan"
+	"github.com/xtls/xray-core/common/uuid"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
@@ -366,13 +367,15 @@ func TestLimitDispatcher_CloseUserInterruptsActiveConnections(t *testing.T) {
 func TestLimitDispatcher_VerifyActiveUserRejectsRevokedAndRotatedCredentials(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	oldAcc := &trojan.MemoryAccount{Password: "old-uuid", Key: trojanHexSha224("old-uuid")}
-	newAcc := &trojan.MemoryAccount{Password: "new-uuid", Key: trojanHexSha224("new-uuid")}
+	oldID, _ := uuid.ParseString("279d4f89-3a2c-488d-a67c-2d39a72acdde")
+	newID, _ := uuid.ParseString("4d5965c8-a60c-452a-a943-af83ec0bb0db")
+	oldAcc := &vless.MemoryAccount{ID: protocol.NewID(oldID), Encryption: "none"}
+	newAcc := &vless.MemoryAccount{ID: protocol.NewID(newID), Encryption: "none"}
 
 	// Initial valid credentials should pass.
 	ld.UpdateLimitsWithAccounts(
 		map[string]int{email: 1},
-		map[string]string{email: "old-uuid"},
+		map[string]string{email: oldID.String()},
 		map[string]protocol.Account{email: oldAcc},
 		nil,
 		nil,
@@ -385,7 +388,7 @@ func TestLimitDispatcher_VerifyActiveUserRejectsRevokedAndRotatedCredentials(t *
 	// while new credentials pass.
 	ld.UpdateLimitsWithAccounts(
 		map[string]int{email: 1},
-		map[string]string{email: "new-uuid"},
+		map[string]string{email: newID.String()},
 		map[string]protocol.Account{email: newAcc},
 		nil,
 		nil,
