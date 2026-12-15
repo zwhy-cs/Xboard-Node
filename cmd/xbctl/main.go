@@ -29,8 +29,13 @@ const (
 	defaultCLIPath         = "/usr/local/bin/xbctl"
 	serviceName            = "xboard-node.service"
 	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
+	serviceDropInDir       = "/etc/systemd/system/xboard-node.service.d"
 	defaultInstallRoot     = "/etc/xboard-node"
 	downloadBase           = "https://github.com/zwhy-cs/Xboard-Node/releases"
+)
+
+var (
+	errHTTPNotFound = errors.New("HTTP 404 not found")
 )
 
 var (
@@ -74,6 +79,7 @@ type fileInstance struct {
 
 type filePanelConfig struct {
 	URL      string `yaml:"url"`
+	Token    string `yaml:"token,omitempty"`
 	TokenEnv string `yaml:"token_env,omitempty"`
 	NodeID   int    `yaml:"node_id,omitempty"`
 	NodeType string `yaml:"node_type,omitempty"`
@@ -81,6 +87,7 @@ type filePanelConfig struct {
 
 type fileMachineConfig struct {
 	MachineID int    `yaml:"machine_id"`
+	Token     string `yaml:"token,omitempty"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
 }
 
@@ -386,10 +393,10 @@ func runUpgrade(args []string) error {
 		return err
 	}
 
-	version := "latest"
+	targetVersion := "latest"
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--version" && i+1 < len(args) {
-			version = args[i+1]
+			targetVersion = args[i+1]
 			i++
 		}
 	}
@@ -400,22 +407,20 @@ func runUpgrade(args []string) error {
 	}
 
 	fmt.Println("Starting upgrade...")
+	if rows, err := collectInstanceRows(); err == nil && len(rows) > 0 {
+		fmt.Printf("Detected %d configured instance(s) (preserving existing Node/Machine config)\n", len(rows))
+	}
 
 	binaryDir := filepath.Dir(defaultBinaryPath)
 	cliDir := filepath.Dir(defaultCLIPath)
 	newBinary := filepath.Join(binaryDir, ".xboard-node.new")
 	newCLI := filepath.Join(cliDir, ".xbctl.new")
 
-	binaryURL := resolveDownloadURL(fmt.Sprintf("xboard-node-linux-%s", arch), version)
-	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
-
-	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadFile(binaryURL, newBinary); err != nil {
+	resolvedVer, err := downloadReleaseArtifact(fmt.Sprintf("xboard-node-linux-%s", arch), targetVersion, newBinary)
+	if err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
-
-	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadFile(cliURL, newCLI); err != nil {
+	if _, err := downloadReleaseArtifact(fmt.Sprintf("xbctl-linux-%s", arch), resolvedVer, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
 	}
@@ -435,42 +440,88 @@ func runUpgrade(args []string) error {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("xbctl version check failed: %s", string(out)))
 	}
 
-	// Backup existing binaries
+	// Migrate legacy kernel.type (auto/singbox) if present and pre-validate
+	// existing config with the new binary BEFORE replacing running binaries.
+	backupConfig := ""
+	if fileExists(defaultConfigPath) {
+		var migErr error
+		backupConfig, migErr = migrateLegacyKernelConfig(defaultConfigPath)
+		if migErr != nil {
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("migrate config: %w", migErr))
+		}
+		if err := validateConfigWithBinary(newBinary, defaultConfigPath, defaultCredentialsPath); err != nil {
+			if backupConfig != "" {
+				_ = os.Rename(backupConfig, defaultConfigPath)
+			}
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("new binary config check failed: %w", err))
+		}
+	}
+
+	// Backup existing binaries and service unit
 	backupBinary := defaultBinaryPath + ".bak"
 	backupCLI := defaultCLIPath + ".bak"
-	// Backup existing binaries
+	backupService := serviceFilePath + ".bak"
 	if fileExists(defaultBinaryPath) {
-		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
+		if err := copyFile(defaultBinaryPath, backupBinary, 0o755); err != nil {
+			if backupConfig != "" {
+				_ = os.Rename(backupConfig, defaultConfigPath)
+			}
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
 		}
 	}
 	if fileExists(defaultCLIPath) {
-		if err := copyFile(defaultCLIPath, backupCLI); err != nil {
+		if err := copyFile(defaultCLIPath, backupCLI, 0o755); err != nil {
+			if backupConfig != "" {
+				_ = os.Rename(backupConfig, defaultConfigPath)
+			}
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup xbctl: %w", err))
 		}
 	}
+	if fileExists(serviceFilePath) {
+		if err := copyFile(serviceFilePath, backupService, 0o644); err != nil {
+			if backupConfig != "" {
+				_ = os.Rename(backupConfig, defaultConfigPath)
+			}
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup service file: %w", err))
+		}
+	}
 
-	// Atomic rename
+	// Atomic rename of binaries
 	if err := os.Rename(newBinary, defaultBinaryPath); err != nil {
+		if backupConfig != "" {
+			_ = os.Rename(backupConfig, defaultConfigPath)
+		}
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("replace binary: %w", err))
 	}
 	if err := os.Rename(newCLI, defaultCLIPath); err != nil {
 		if fileExists(backupBinary) {
-			os.Rename(backupBinary, defaultBinaryPath)
+			_ = os.Rename(backupBinary, defaultBinaryPath)
+		}
+		if backupConfig != "" {
+			_ = os.Rename(backupConfig, defaultConfigPath)
 		}
 		os.Remove(newCLI)
 		return fmt.Errorf("replace xbctl: %w", err)
 	}
 
 	// Recreate /usr/bin/xbctl symlink
-	os.Remove("/usr/bin/xbctl")
-	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
+	_ = os.Remove("/usr/bin/xbctl")
+	_ = os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
 
-	// Restart service
+	// Refresh systemd unit file to keep service definitions up to date
+	if err := regenerateServiceFile(); err != nil {
+		fmt.Printf("Warning: failed to refresh service file: %v\n", err)
+	}
+
+	// Restart service and verify health
 	fmt.Println("Restarting service...")
-	runCommand("systemctl", "daemon-reload")
-	if err := runCommand("systemctl", "restart", serviceName); err != nil {
-		fmt.Println("Restart failed, rolling back...")
+	_ = runCommand("systemctl", "daemon-reload")
+	restartErr := runCommand("systemctl", "restart", serviceName)
+	if restartErr == nil {
+		restartErr = waitForServiceHealthy(30 * time.Second)
+	}
+	if restartErr != nil {
+		fmt.Printf("Upgrade verification failed (%v), rolling back...\n", restartErr)
 		rollbackOK := true
 		if fileExists(backupBinary) {
 			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
@@ -484,19 +535,35 @@ func runUpgrade(args []string) error {
 				rollbackOK = false
 			}
 		}
-		runCommand("systemctl", "daemon-reload")
+		if fileExists(backupService) {
+			if e := os.Rename(backupService, serviceFilePath); e != nil {
+				fmt.Printf("Warning: rollback service file failed: %v\n", e)
+				rollbackOK = false
+			}
+		}
+		if backupConfig != "" && fileExists(backupConfig) {
+			if e := os.Rename(backupConfig, defaultConfigPath); e != nil {
+				fmt.Printf("Warning: rollback config failed: %v\n", e)
+				rollbackOK = false
+			}
+		}
+		_ = runCommand("systemctl", "daemon-reload")
 		if e := runCommand("systemctl", "restart", serviceName); e != nil {
 			return fmt.Errorf("upgrade and rollback restart both failed: %w", e)
 		}
 		if rollbackOK {
-			return errors.New("upgrade failed: service restart failed, rolled back successfully")
+			return fmt.Errorf("upgrade failed (%v), rolled back successfully", restartErr)
 		}
-		return errors.New("upgrade failed: partial rollback, check binary state manually")
+		return fmt.Errorf("upgrade failed (%v): partial rollback, check binary state manually", restartErr)
 	}
 
 	// Clean up backups
-	os.Remove(backupBinary)
-	os.Remove(backupCLI)
+	_ = os.Remove(backupBinary)
+	_ = os.Remove(backupCLI)
+	_ = os.Remove(backupService)
+	if backupConfig != "" {
+		_ = os.Remove(backupConfig)
+	}
 
 	// Update install-meta.json
 	newVer := "unknown"
@@ -505,7 +572,7 @@ func runUpgrade(args []string) error {
 	}
 	if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
 		instances, _ := root.NormalizeInstances()
-		writeInstallMetaVersioned(defaultMetaPath, root, newVer, latestInstanceID(instances))
+		_ = writeInstallMetaVersioned(defaultMetaPath, root, newVer, latestInstanceID(instances))
 	}
 
 	fmt.Printf("Upgrade complete (version: %s)\n", newVer)
@@ -528,6 +595,15 @@ func runUninstall(args []string) error {
 		}
 	}
 
+	// Display detected installation summary before confirmation.
+	fmt.Println("Detected xboard-node installation:")
+	fmt.Printf("  service: %s\n", systemctlState())
+	if rows, err := collectInstanceRows(); err == nil && len(rows) > 0 {
+		for _, r := range rows {
+			fmt.Printf("  instance: %s (mode=%s, panel=%s, %s)\n", r.ID, r.Mode, r.Panel, r.Target)
+		}
+	}
+
 	if !yes {
 		fmt.Print("Proceed with uninstall? [y/N]: ")
 		var answer string
@@ -536,41 +612,105 @@ func runUninstall(args []string) error {
 			fmt.Println("Uninstall cancelled")
 			return nil
 		}
+		if !purge {
+			fmt.Print("Also completely purge configs, credentials, certs, and runtime data? [y/N]: ")
+			var purgeAns string
+			fmt.Scanln(&purgeAns)
+			if purgeAns == "y" || purgeAns == "Y" {
+				purge = true
+			}
+		}
 	}
 
 	var warnings []string
 
-	// Stop and disable service
-	if fileExists(serviceFilePath) {
-		if err := runCommand("systemctl", "stop", serviceName); err != nil {
-			warnings = append(warnings, fmt.Sprintf("stop service: %v", err))
-		}
-		if err := runCommand("systemctl", "disable", serviceName); err != nil {
-			warnings = append(warnings, fmt.Sprintf("disable service: %v", err))
-		}
-		if err := os.Remove(serviceFilePath); err != nil {
-			warnings = append(warnings, fmt.Sprintf("remove service file: %v", err))
-		}
-		runCommand("systemctl", "daemon-reload")
+	// Inspect config.yml BEFORE removing /etc/xboard-node so --purge can also
+	// clean any safe custom xboard-node directories or log files.
+	var customPurgePaths []string
+	if purge && fileExists(defaultConfigPath) {
+		customPurgePaths = collectCustomCleanupPaths(defaultConfigPath)
 	}
 
-	// Remove binaries
-	// Remove binaries and symlinks
-	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"} {
+	// Stop and disable systemd service unconditionally (even if unit file is missing).
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		_ = exec.Command("systemctl", "stop", serviceName).Run()
+		_ = exec.Command("systemctl", "disable", serviceName).Run()
+	}
+
+	// Ensure no lingering xboard-node process remains alive holding ports.
+	terminateLingeringProcesses()
+
+	// Remove all systemd unit files, drop-ins, and wants symlinks.
+	unitPaths := []string{
+		serviceFilePath,
+		"/lib/systemd/system/" + serviceName,
+		"/usr/lib/systemd/system/" + serviceName,
+		"/etc/systemd/system/multi-user.target.wants/" + serviceName,
+	}
+	for _, p := range unitPaths {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
+		}
+	}
+	if err := os.RemoveAll(serviceDropInDir); err != nil && !os.IsNotExist(err) {
+		warnings = append(warnings, fmt.Sprintf("remove %s: %v", serviceDropInDir, err))
+	}
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+		_ = exec.Command("systemctl", "reset-failed", serviceName).Run()
+		_ = exec.Command("systemctl", "reset-failed").Run()
+	}
+
+	// Remove binaries, symlinks, and any leftover upgrade temp/backup files
+	// (remove defaultCLIPath last after all cleanup completes).
+	binaryArtifacts := []string{
+		defaultBinaryPath,
+		defaultBinaryPath + ".bak",
+		filepath.Join(filepath.Dir(defaultBinaryPath), ".xboard-node.new"),
+		"/usr/bin/xboard-node",
+		defaultCLIPath + ".bak",
+		filepath.Join(filepath.Dir(defaultCLIPath), ".xbctl.new"),
+		"/usr/bin/xbctl",
+	}
+	for _, p := range binaryArtifacts {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
 		}
 	}
 
 	if purge {
-		if err := os.RemoveAll(defaultInstallRoot); err != nil {
-			warnings = append(warnings, fmt.Sprintf("remove %s: %v", defaultInstallRoot, err))
-		} else {
-			fmt.Printf("Removed %s\n", defaultInstallRoot)
+		purgeDirs := []string{
+			defaultInstallRoot,
+			"/var/log/xboard-node",
+			"/var/lib/xboard-node",
+			"/var/cache/xboard-node",
+			"/run/xboard-node",
+		}
+		purgeDirs = append(purgeDirs, customPurgePaths...)
+		seen := make(map[string]bool, len(purgeDirs))
+		for _, p := range purgeDirs {
+			clean := filepath.Clean(p)
+			if seen[clean] {
+				continue
+			}
+			seen[clean] = true
+			if !fileExists(clean) {
+				continue
+			}
+			if err := os.RemoveAll(clean); err != nil {
+				warnings = append(warnings, fmt.Sprintf("remove %s: %v", clean, err))
+			} else {
+				fmt.Printf("Removed %s\n", clean)
+			}
 		}
 	} else {
-		os.Remove(defaultMetaPath)
-		fmt.Printf("Config preserved under %s\n", defaultInstallRoot)
+		_ = os.Remove(defaultMetaPath)
+		fmt.Printf("Config preserved under %s (re-run with --purge to remove everything)\n", defaultInstallRoot)
+	}
+
+	// Remove xbctl itself last.
+	if err := os.Remove(defaultCLIPath); err != nil && !os.IsNotExist(err) {
+		warnings = append(warnings, fmt.Sprintf("remove %s: %v", defaultCLIPath, err))
 	}
 
 	if len(warnings) > 0 {
@@ -599,6 +739,40 @@ func resolveDownloadURL(artifact, version string) string {
 	return downloadBase + "/download/" + version + "/" + artifact
 }
 
+func downloadReleaseArtifact(artifact, targetVersion, dest string) (string, error) {
+	url := resolveDownloadURL(artifact, targetVersion)
+	fmt.Printf("Downloading %s...\n", url)
+	err := downloadFileWithRetry(url, dest, 3)
+	if err == nil {
+		return targetVersion, nil
+	}
+	if targetVersion == "latest" && errors.Is(err, errHTTPNotFound) {
+		fmt.Println("No 'latest' release found, falling back to 'dev' release...")
+		fallbackURL := resolveDownloadURL(artifact, "dev")
+		fmt.Printf("Downloading %s...\n", fallbackURL)
+		if fbErr := downloadFileWithRetry(fallbackURL, dest, 3); fbErr != nil {
+			return "", fbErr
+		}
+		return "dev", nil
+	}
+	return "", err
+}
+
+func downloadFileWithRetry(url, dest string, attempts int) error {
+	var lastErr error
+	for i := 1; i <= attempts; i++ {
+		lastErr = downloadFile(url, dest)
+		if lastErr == nil || errors.Is(lastErr, errHTTPNotFound) {
+			return lastErr
+		}
+		if i < attempts {
+			fmt.Printf("Download failed (%v), retrying (%d/%d)...\n", lastErr, i+1, attempts)
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return lastErr
+}
+
 func downloadFile(url, dest string) error {
 	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Get(url)
@@ -606,16 +780,187 @@ func downloadFile(url, dest string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%w: %s", errHTTPNotFound, url)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
 	f, err := os.Create(dest)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	n, err := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if err != nil {
+		os.Remove(dest)
+		return err
+	}
+	if closeErr != nil {
+		os.Remove(dest)
+		return closeErr
+	}
+	if n == 0 {
+		os.Remove(dest)
+		return fmt.Errorf("empty response from %s", url)
+	}
+	return nil
+}
+
+func loadEnvFile(path string) []string {
+	env := append([]string(nil), os.Environ()...)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return env
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+			continue
+		}
+		env = append(env, line)
+	}
+	return env
+}
+
+func validateConfigWithBinary(binaryPath, configPath, credPath string) error {
+	cmd := exec.Command(binaryPath, "-c", configPath, "-t")
+	cmd.Env = loadEnvFile(credPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func isLegacyKernelType(kt string) bool {
+	switch strings.ToLower(strings.TrimSpace(kt)) {
+	case "auto", "singbox", "sing-box", "xray-core":
+		return true
+	default:
+		return false
+	}
+}
+
+func migrateLegacyKernelConfig(configPath string) (string, error) {
+	root, err := loadWritableRootConfig(configPath)
+	if err != nil {
+		return "", nil // let newBinary -t surface parse errors directly
+	}
+	changed := false
+	if isLegacyKernelType(root.Config.Kernel.Type) {
+		root.Config.Kernel.Type = "xray"
+		changed = true
+	}
+	for i := range root.Instances {
+		if isLegacyKernelType(root.Instances[i].Kernel.Type) {
+			root.Instances[i].Kernel.Type = "xray"
+			changed = true
+		}
+	}
+	if !changed {
+		return "", nil
+	}
+	backupPath := configPath + ".bak"
+	if err := copyFile(configPath, backupPath, 0o600); err != nil {
+		return "", fmt.Errorf("backup config: %w", err)
+	}
+	if err := writeRootConfig(configPath, root); err != nil {
+		_ = os.Remove(backupPath)
+		return "", fmt.Errorf("write migrated config: %w", err)
+	}
+	fmt.Println("Migrated legacy kernel.type to 'xray' in config.yml")
+	return backupPath, nil
+}
+
+func waitForServiceHealthy(timeout time.Duration) error {
+	if instanceAwareHealth() == "disabled" {
+		time.Sleep(2 * time.Second)
+		if st := systemctlState(); st != "active" {
+			return fmt.Errorf("service state is %q (expected active)", st)
+		}
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	graceUntil := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := systemctlState()
+		if st == "active" && instanceAwareHealth() == "ok" {
+			return nil
+		}
+		if time.Now().After(graceUntil) && (st == "failed" || st == "inactive") {
+			return fmt.Errorf("service exited prematurely (state=%s)", st)
+		}
+		time.Sleep(1 * time.Second)
+	}
+	return fmt.Errorf("health check timed out after %v (service=%s)", timeout, systemctlState())
+}
+
+func terminateLingeringProcesses() {
+	if _, err := exec.LookPath("pkill"); err != nil {
+		return
+	}
+	if err := exec.Command("pkill", "-TERM", "-x", "xboard-node").Run(); err != nil {
+		return // no matching processes
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := exec.Command("pgrep", "-x", "xboard-node").Run(); err != nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	_ = exec.Command("pkill", "-KILL", "-x", "xboard-node").Run()
+}
+
+func collectCustomCleanupPaths(configPath string) []string {
+	root, err := loadWritableRootConfig(configPath)
+	if err != nil {
+		return nil
+	}
+	var candidates []string
+	addIfSafe := func(p string) {
+		if isSafeCustomCleanupPath(p) {
+			candidates = append(candidates, filepath.Clean(p))
+		}
+	}
+	collectFrom := func(c config.Config) {
+		addIfSafe(c.Kernel.ConfigDir)
+		addIfSafe(c.Kernel.GeoDataDir)
+		addIfSafe(c.Cert.CertDir)
+		out := strings.TrimSpace(c.Log.Output)
+		if out != "" && out != "stdout" && out != "stderr" {
+			addIfSafe(out)
+		}
+	}
+	collectFrom(root.Config)
+	for _, inst := range root.Instances {
+		collectFrom(inst)
+	}
+	return candidates
+}
+
+// isSafeCustomCleanupPath guards against ever deleting system directories when
+// purging custom paths parsed from config.yml. Only paths explicitly scoped to
+// xboard-node (outside /etc/xboard-node which is already purged) are allowed.
+func isSafeCustomCleanupPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || !filepath.IsAbs(p) {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if clean == defaultInstallRoot || strings.HasPrefix(clean, defaultInstallRoot+"/") {
+		return false
+	}
+	lower := strings.ToLower(clean)
+	if !strings.Contains(lower, "xboard-node") {
+		return false
+	}
+	switch clean {
+	case "/", "/etc", "/usr", "/var", "/var/log", "/var/lib", "/var/cache", "/run", "/tmp", "/home", "/root", "/opt":
+		return false
+	}
+	return true
 }
 
 func cleanupFiles(a, b string, err error) error {
@@ -629,12 +974,12 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-func copyFile(src, dst string) error {
+func copyFile(src, dst string, mode os.FileMode) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o755)
+	return os.WriteFile(dst, data, mode)
 }
 
 func runCommand(name string, args ...string) error {
@@ -908,10 +1253,16 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				GoGCPercent: inst.Runtime.GoGCPercent,
 			}
 		}
+		if inst.Panel.TokenEnv == "" && inst.Panel.Token != "" {
+			fi.Panel.Token = inst.Panel.Token
+		}
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
 				MachineID: inst.Machine.MachineID,
 				TokenEnv:  inst.Machine.TokenEnv,
+			}
+			if inst.Machine.TokenEnv == "" && inst.Machine.Token != "" {
+				fi.Machine.Token = inst.Machine.Token
 			}
 			fi.Panel.NodeID = 0
 			fi.Panel.NodeType = ""
@@ -1255,7 +1606,7 @@ func runConfigInit(args []string) error {
 		case "--mode":
 			i++
 			mode = args[i]
-		case "--panel-url":
+		case "--panel-url", "--panel", "-a", "--api":
 			i++
 			panelURL = args[i]
 		case "--node-id":
@@ -1318,6 +1669,9 @@ func runConfigInit(args []string) error {
 	}
 	if mode == "machine" && machineID <= 0 {
 		return errors.New("--machine-id is required for machine mode")
+	}
+	if kernelType == "" || isLegacyKernelType(kernelType) {
+		kernelType = "xray"
 	}
 
 	// Build the new instance.

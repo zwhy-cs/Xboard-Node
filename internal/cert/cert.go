@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -134,12 +135,82 @@ func (m *Manager) loadPersistedPEM() bool {
 	return true
 }
 
+// loadPersistedSelfSigned loads a persisted certificate only when it is a
+// valid, non-expiring self-signed certificate matching the requested domain.
+// This prevents stale certs from previous modes (e.g. content/file) or other
+// domains from being reused during hot reconfiguration.
+func (m *Manager) loadPersistedSelfSigned(domain string) bool {
+	dir := m.cfg.CertDir
+	if dir == "" {
+		return false
+	}
+	certPEM, err := os.ReadFile(filepath.Join(dir, "cert.pem"))
+	if err != nil {
+		return false
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(dir, "key.pem"))
+	if err != nil {
+		return false
+	}
+	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+		nlog.Core().Warn("cert: persisted cert invalid, will regenerate", "error", err)
+		return false
+	}
+	leaf, err := parseLeafCertificate(certPEM)
+	if err != nil {
+		return false
+	}
+	if !bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
+		return false
+	}
+	if !time.Now().Add(24 * time.Hour).Before(leaf.NotAfter) {
+		return false
+	}
+	if !certMatchesDomain(leaf, domain) {
+		return false
+	}
+	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
+	nlog.Core().Info("cert: loaded persisted self-signed certificate from disk", "dir", dir, "domain", domain)
+	return true
+}
+
+func parseLeafCertificate(certPEM []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, fmt.Errorf("invalid certificate PEM")
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func certMatchesDomain(cert *x509.Certificate, domain string) bool {
+	if cert == nil {
+		return false
+	}
+	if ip := net.ParseIP(domain); ip != nil {
+		for _, cand := range cert.IPAddresses {
+			if cand.Equal(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, dns := range cert.DNSNames {
+		if strings.EqualFold(dns, domain) {
+			return true
+		}
+	}
+	return len(cert.DNSNames) == 0 && strings.EqualFold(cert.Subject.CommonName, domain)
+}
+
 // Reconfigure applies a new cert configuration at runtime (e.g. from panel push).
 // Returns true when the PEM material changed (caller should restart kernel).
 func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bool, error) {
 	if newCfg.CertDir == "" {
 		newCfg.CertDir = m.cfg.CertDir
 	}
+
+	oldCfg := m.cfg
+	oldTLS := m.TLSCert()
 
 	// If ACME is running and the new config materially differs (or switches
 	// away from ACME), tear down the old certmagic instance first.
@@ -151,10 +222,17 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		}
 	}
 
-	oldTLS := m.TLSCert()
 	m.cfg = newCfg
 
 	if err := m.Start(ctx); err != nil {
+		// Restore previous config and PEM material so a failed hot-reconfigure
+		// never leaves the live kernel without its working certificate.
+		m.cfg = oldCfg
+		if oldTLS.HasCert() {
+			m.mat.Store(&certMaterial{certPEM: oldTLS.CertPEM, keyPEM: oldTLS.KeyPEM})
+		} else {
+			m.mat.Store(nil)
+		}
 		return false, fmt.Errorf("cert reconfigure: %w", err)
 	}
 
@@ -268,6 +346,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	switch mode {
 	case "none", "":
+		m.mat.Store(nil)
 		return nil
 	case "file":
 		return m.startFile()
@@ -314,14 +393,14 @@ func (m *Manager) startFile() error {
 // ─── Mode: self ────────────────────────────────────────────────────────────
 
 func (m *Manager) startSelfSigned() error {
-	// Reuse persisted self-signed cert if available and valid.
-	if m.loadPersistedPEM() {
-		return nil
-	}
-
 	domain := m.cfg.Domain
 	if domain == "" {
 		domain = "localhost"
+	}
+
+	// Reuse persisted self-signed cert only if it is valid and matches domain.
+	if m.loadPersistedSelfSigned(domain) {
+		return nil
 	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

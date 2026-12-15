@@ -76,19 +76,24 @@ load_health_port_from_config() {
     if [ ! -f "$cfg_path" ]; then
         return
     fi
-    local parsed
-    if [ -x "$CLI_PATH" ]; then
-        parsed=$("$CLI_PATH" config health-port --config "$cfg_path" 2>/dev/null)
-    else
-        parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9')
+    local parsed=""
+    local cli_bin=""
+    if [ -n "$TMP_DIR" ] && [ -x "$TMP_DIR/xbctl" ]; then
+        cli_bin="$TMP_DIR/xbctl"
+    elif [ -x "$CLI_PATH" ]; then
+        cli_bin="$CLI_PATH"
     fi
-    if [ -n "$parsed" ] && [ "$parsed" -ge 0 ] 2>/dev/null; then
+    if [ -n "$cli_bin" ]; then
+        parsed=$("$cli_bin" config health-port --config "$cfg_path" 2>/dev/null || true)
+    else
+        parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9' || true)
+    fi
+    if [ -n "$parsed" ] && [ "$parsed" -gt 0 ] 2>/dev/null; then
         HEALTH_PORT="$parsed"
-        if [ "$HEALTH_PORT" -eq 0 ]; then
-            HEALTH_ENABLED=0
-        else
-            HEALTH_ENABLED=1
-        fi
+        HEALTH_ENABLED=1
+    else
+        HEALTH_PORT=0
+        HEALTH_ENABLED=0
     fi
 }
 
@@ -481,11 +486,33 @@ select_binary_source() {
 
 resolve_download_url() {
     local artifact="$1"
-    if [ "$RELEASE_VERSION" = "latest" ]; then
+    local ver="${2:-$RELEASE_VERSION}"
+    if [ "$ver" = "latest" ]; then
         DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/latest/download/${artifact}"
     else
-        DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/download/${RELEASE_VERSION}/${artifact}"
+        DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/download/${ver}/${artifact}"
     fi
+}
+
+download_release_artifact() {
+    local artifact="$1"
+    local dest="$2"
+    resolve_download_url "$artifact" "$RELEASE_VERSION"
+    log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
+    if curl -fsSL --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$dest" && [ -s "$dest" ]; then
+        return 0
+    fi
+    if [ "$RELEASE_VERSION" = "latest" ]; then
+        log_warn "Release 'latest' unavailable for ${artifact}, falling back to 'dev' release"
+        RELEASE_VERSION="dev"
+        resolve_download_url "$artifact" "dev"
+        log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
+        if curl -fsSL --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$dest" && [ -s "$dest" ]; then
+            return 0
+        fi
+    fi
+    log_error "Failed to download ${artifact} from ${DOWNLOAD_URL}"
+    return 1
 }
 
 stage_binary() {
@@ -496,10 +523,7 @@ stage_binary() {
         log_step "Using local binary: ${local_src}"
         cp "$local_src" "$staged"
     else
-        resolve_download_url "xboard-node-linux-${ARCH}"
-        log_step "Downloading binary: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
-            log_error "Failed to download binary from ${DOWNLOAD_URL}"
+        if ! download_release_artifact "xboard-node-linux-${ARCH}" "$staged"; then
             exit 1
         fi
     fi
@@ -528,10 +552,7 @@ stage_xbctl() {
         log_step "Using local xbctl binary: ${local_src}"
         cp "$local_src" "$staged"
     else
-        resolve_download_url "xbctl-linux-${ARCH}"
-        log_step "Downloading xbctl: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
-            log_error "Failed to download xbctl from ${DOWNLOAD_URL}"
+        if ! download_release_artifact "xbctl-linux-${ARCH}" "$staged"; then
             exit 1
         fi
     fi
@@ -556,11 +577,13 @@ render_config() {
         --meta "$TMP_DIR/install-meta.json"
         --install-root "$INSTALL_ROOT"
     )
-    if [ -f "$CONFIG_FILE" ]; then
-        init_args+=(--config "$CONFIG_FILE")
-    fi
-    if [ -f "$CREDENTIALS_FILE" ]; then
-        init_args+=(--credentials-in "$CREDENTIALS_FILE")
+    if [ "$FORCE_RECONFIGURE" -ne 1 ]; then
+        if [ -f "$CONFIG_FILE" ]; then
+            init_args+=(--config "$CONFIG_FILE")
+        fi
+        if [ -f "$CREDENTIALS_FILE" ]; then
+            init_args+=(--credentials-in "$CREDENTIALS_FILE")
+        fi
     fi
     if [ "$MODE" = "machine" ]; then
         init_args+=(--machine-id "$MACHINE_ID")
@@ -665,6 +688,10 @@ wait_for_health() {
         return 1
     fi
     if [ "$HEALTH_ENABLED" -eq 0 ]; then
+        sleep 2
+        if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+            return 1
+        fi
         return 0
     fi
     local attempt=0
@@ -725,6 +752,41 @@ perform_install() {
     log_info "CLI: ${CLI_PATH}  (run '${CLI_PATH} list' if xbctl is not in PATH)"
 }
 
+validate_existing_config_with_staged() {
+    if [ ! -f "$CONFIG_FILE" ]; then
+        return 0
+    fi
+    log_step "Validating existing config with new binary"
+    if ! (
+        set -a
+        # shellcheck disable=SC1090
+        [ -f "$CREDENTIALS_FILE" ] && . "$CREDENTIALS_FILE"
+        set +a
+        "$TMP_DIR/xboard-node" -c "$CONFIG_FILE" -t
+    ); then
+        log_error "Existing config failed validation with the new binary"
+        return 1
+    fi
+}
+
+migrate_legacy_kernel_in_config() {
+    if [ ! -f "$CONFIG_FILE" ]; then
+        return 0
+    fi
+    if grep -Eq '^[[:space:]]*type:[[:space:]]*["'\'']?(auto|singbox|sing-box|xray-core)["'\'']?[[:space:]]*$' "$CONFIG_FILE"; then
+        log_warn "Migrating legacy kernel.type to xray in ${CONFIG_FILE}"
+        sed -E -i 's/^([[:space:]]*type:[[:space:]]*)["'\'']?(auto|singbox|sing-box|xray-core)["'\'']?[[:space:]]*$/\1xray/' "$CONFIG_FILE"
+    fi
+}
+
+atomic_install_binary() {
+    local src="$1"
+    local dst="$2"
+    local tmp_dst="${dst}.new"
+    install -m 755 "$src" "$tmp_dst"
+    mv -f "$tmp_dst" "$dst"
+}
+
 perform_upgrade() {
     detect_current_state
     if [ "$CURRENT_STATE" = "fresh" ]; then
@@ -736,23 +798,49 @@ perform_upgrade() {
     ensure_dirs
     stage_binary
     stage_xbctl
+    load_health_port_from_config "$CONFIG_FILE"
     render_service
     backup_existing_state
-    install -m 755 "$TMP_DIR/xboard-node" "$BINARY_PATH"
-    install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
+    migrate_legacy_kernel_in_config
+    validate_existing_config_with_staged
+
+    atomic_install_binary "$TMP_DIR/xboard-node" "$BINARY_PATH"
+    atomic_install_binary "$TMP_DIR/xbctl" "$CLI_PATH"
     ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+    if [ -f "$0" ] && [ "$(realpath "$0" 2>/dev/null || echo "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
+        install -m 755 "$0" "$INSTALLER_COPY_PATH"
+    fi
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
     systemctl restart "$SERVICE_NAME"
     if ! wait_for_health; then
         log_error "Upgrade health check failed"
         show_recent_logs
         return 1
     fi
-    log_info "Upgrade succeeded"
+
+    # Refresh install-meta.json version if present
+    local new_ver
+    new_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
+    if [ -f "$INSTALL_META" ]; then
+        sed -E -i "s/\"version\":[[:space:]]*\"[^\"]*\"/\"version\": \"${new_ver//\//\\/}\"/" "$INSTALL_META" || true
+    fi
+    log_info "Upgrade succeeded (${new_ver})"
 }
 
 confirm_uninstall() {
+    echo
+    log_info "Detected xboard-node installation:"
+    if command -v systemctl >/dev/null 2>&1; then
+        echo "  service: $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive)"
+    fi
+    if [ -x "$CLI_PATH" ]; then
+        "$CLI_PATH" list 2>/dev/null || true
+    elif [ -f "$CONFIG_FILE" ]; then
+        echo "  config:  ${CONFIG_FILE}"
+    fi
+
     if [ "$YES" -eq 1 ]; then
         return
     fi
@@ -762,25 +850,79 @@ confirm_uninstall() {
         log_warn "Uninstall cancelled"
         exit 0
     fi
+    if [ "$PURGE" -eq 0 ]; then
+        read -r -p "Also completely purge configs, credentials, certs, and runtime data? [y/N]: " purge_ans
+        if [[ "$purge_ans" =~ ^[Yy]$ ]]; then
+            PURGE=1
+        fi
+    fi
+}
+
+terminate_lingering_processes() {
+    if ! command -v pkill >/dev/null 2>&1; then
+        return
+    fi
+    if ! pkill -TERM -x "$APP_NAME" >/dev/null 2>&1; then
+        return
+    fi
+    local waited=0
+    while [ "$waited" -lt 15 ]; do
+        if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    pkill -KILL -x "$APP_NAME" >/dev/null 2>&1 || true
 }
 
 perform_uninstall() {
     confirm_uninstall
-    if [ -f "$SERVICE_PATH" ]; then
+
+    if command -v systemctl >/dev/null 2>&1; then
         systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        rm -f "$SERVICE_PATH"
-        systemctl daemon-reload || true
     fi
-    rm -f "$BINARY_PATH"
-    rm -f "$CLI_PATH"
-    rm -f /usr/bin/xbctl 2>/dev/null || true
+
+    terminate_lingering_processes
+
+    rm -f \
+        "$SERVICE_PATH" \
+        "/lib/systemd/system/${SERVICE_NAME}" \
+        "/usr/lib/systemd/system/${SERVICE_NAME}" \
+        "/etc/systemd/system/multi-user.target.wants/${SERVICE_NAME}" \
+        2>/dev/null || true
+    rm -rf "/etc/systemd/system/${SERVICE_NAME}.d" 2>/dev/null || true
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl reset-failed >/dev/null 2>&1 || true
+    fi
+
+    rm -f \
+        "$BINARY_PATH" \
+        "${BINARY_PATH}.bak" \
+        "${BINARY_PATH}.new" \
+        "/usr/local/bin/.xboard-node.new" \
+        "/usr/bin/xboard-node" \
+        "$CLI_PATH" \
+        "${CLI_PATH}.bak" \
+        "${CLI_PATH}.new" \
+        "/usr/local/bin/.xbctl.new" \
+        "/usr/bin/xbctl" \
+        2>/dev/null || true
+
     if [ "$PURGE" -eq 1 ]; then
-        rm -rf "$INSTALL_ROOT"
-        log_info "Removed ${INSTALL_ROOT}"
+        for dir in "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}"; do
+            if [ -e "$dir" ]; then
+                rm -rf "$dir"
+                log_info "Removed ${dir}"
+            fi
+        done
     else
         rm -f "$INSTALL_META"
-        log_info "Config preserved under ${INSTALL_ROOT}"
+        log_info "Config preserved under ${INSTALL_ROOT} (re-run with --purge to remove everything)"
     fi
     log_info "Uninstall complete"
 }
@@ -822,6 +964,11 @@ main() {
             perform_status
             exit 0
             ;;
+        uninstall)
+            check_root
+            perform_uninstall
+            exit 0
+            ;;
     esac
 
     check_root
@@ -836,9 +983,6 @@ main() {
             ;;
         upgrade)
             perform_upgrade
-            ;;
-        uninstall)
-            perform_uninstall
             ;;
         *)
             log_error "Unknown action: $ACTION"

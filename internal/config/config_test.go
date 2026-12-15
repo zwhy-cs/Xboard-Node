@@ -156,6 +156,28 @@ kernel:
 	}
 }
 
+func TestLoad_MigratesLegacyKernelTypes(t *testing.T) {
+	for _, legacy := range []string{"auto", "singbox", "sing-box", "xray-core", "Xray"} {
+		t.Run(legacy, func(t *testing.T) {
+			path := writeTemp(t, fmt.Sprintf(`
+panel:
+  url: "https://example.com"
+  token: "tok"
+  node_id: 1
+kernel:
+  type: %q
+`, legacy))
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load(%q): %v", legacy, err)
+			}
+			if cfg.Kernel.Type != "xray" {
+				t.Errorf("kernel.type: got %q, want xray", cfg.Kernel.Type)
+			}
+		})
+	}
+}
+
 func TestLoad_XrayKernel(t *testing.T) {
 	path := writeTemp(t, `
 panel:

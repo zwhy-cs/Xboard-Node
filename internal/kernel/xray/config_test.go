@@ -263,18 +263,22 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 
 func TestBuildRouting_Default(t *testing.T) {
 	routing := buildRouting(nil, nil, nil)
-	rules := routing["rules"].([]M)
-
-	if len(rules) != 1 {
-		t.Fatalf("expected 1 default rule, got %d", len(rules))
+	if routing["domainStrategy"] != "AsIs" {
+		t.Fatalf("domainStrategy = %v, want AsIs", routing["domainStrategy"])
 	}
-
-	if rules[0]["outboundTag"] != "block" {
-		t.Errorf("expected block outbound, got %v", rules[0]["outboundTag"])
+	rules, ok := routing["rules"].([]M)
+	if !ok {
+		t.Fatalf("expected rules slice, got %T", routing["rules"])
 	}
-	ips := rules[0]["ip"].([]string)
-	if len(ips) < 5 {
-		t.Errorf("expected multiple private CIDRs, got %d", len(ips))
+	if len(rules) != 0 {
+		t.Fatalf("expected 0 default rules (xray official default), got %d", len(rules))
+	}
+	data, err := json.Marshal(routing)
+	if err != nil {
+		t.Fatalf("marshal routing: %v", err)
+	}
+	if string(data) != `{"domainStrategy":"AsIs","rules":[]}` {
+		t.Fatalf("unexpected default routing JSON: %s", string(data))
 	}
 }
 
@@ -295,35 +299,35 @@ func TestBuildRouting_WithRules(t *testing.T) {
 	routing := buildRouting(testRouteRules(rules), nil, nil)
 	xrayRules := routing["rules"].([]M)
 
-	// 1 default + 2 domain rules + 1 IP rule = 4
-	if len(xrayRules) != 4 {
-		t.Fatalf("expected 4 rules, got %d", len(xrayRules))
+	// 2 domain rules + 1 IP rule = 3 (no extra hardcoded default rules)
+	if len(xrayRules) != 3 {
+		t.Fatalf("expected 3 rules, got %d", len(xrayRules))
 	}
 
-	// Rule 1: domains block
-	r1 := xrayRules[1]
-	domains := r1["domain"].([]string)
+	// Rule 0: domains block
+	r0 := xrayRules[0]
+	domains := r0["domain"].([]string)
 	if len(domains) != 2 {
 		t.Fatalf("expected 2 domains, got %d", len(domains))
 	}
 	if domains[0] != "domain:baidu.com" || domains[1] != "domain:qq.com" {
 		t.Errorf("unexpected domains: %v", domains)
 	}
-	if r1["outboundTag"] != "block" {
-		t.Errorf("expected block, got %v", r1["outboundTag"])
+	if r0["outboundTag"] != "block" {
+		t.Errorf("expected block, got %v", r0["outboundTag"])
 	}
 
-	// Rule 2: IP block
-	r2 := xrayRules[2]
-	ips := r2["ip"].([]string)
+	// Rule 1: IP block
+	r1 := xrayRules[1]
+	ips := r1["ip"].([]string)
 	if len(ips) != 1 || ips[0] != "10.0.0.0/8" {
 		t.Errorf("unexpected IPs: %v", ips)
 	}
 
-	// Rule 3: direct
-	r3 := xrayRules[3]
-	if r3["outboundTag"] != "direct" {
-		t.Errorf("expected direct, got %v", r3["outboundTag"])
+	// Rule 2: direct
+	r2 := xrayRules[2]
+	if r2["outboundTag"] != "direct" {
+		t.Errorf("expected direct, got %v", r2["outboundTag"])
 	}
 }
 
@@ -345,9 +349,9 @@ func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
 
 	routing := buildRouting(nil, customRules, nil)
 	xrayRules := routing["rules"].([]M)
-	// 1 combined custom rule (AND semantics) + 1 default private-IP block rule = 2
-	if len(xrayRules) != 2 {
-		t.Fatalf("expected 2 rules, got %d", len(xrayRules))
+	// 1 combined custom rule (AND semantics)
+	if len(xrayRules) != 1 {
+		t.Fatalf("expected 1 rule, got %d", len(xrayRules))
 	}
 	r := xrayRules[0]
 	if r["outboundTag"] != "warp-jp" {
@@ -651,20 +655,20 @@ func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
 	routing := cfg["routing"].(M)
 	rules := routing["rules"].([]M)
 
-	// 1 default block + 1 domain block + 1 ip block + 1 dns rule = 4
-	if len(rules) != 4 {
-		t.Fatalf("expected 4 rules, got %d", len(rules))
+	// 1 domain block + 1 ip block + 1 dns rule = 3
+	if len(rules) != 3 {
+		t.Fatalf("expected 3 rules, got %d", len(rules))
 	}
-	domains := rules[1]["domain"].([]string)
+	domains := rules[0]["domain"].([]string)
 	if domains[0] != "regexp:.*\\.ads\\.com$" || domains[1] != "full:exact.example.com" {
 		t.Fatalf("expected prefixed xray domain matchers preserved, got %v", domains)
 	}
-	ips := rules[2]["ip"].([]string)
+	ips := rules[1]["ip"].([]string)
 	if ips[0] != "1.2.3.4" || ips[1] != "geoip:cn" {
 		t.Fatalf("expected raw IP and geoip in ip matcher, got %v", ips)
 	}
-	if rules[3]["outboundTag"] != "dns-out" {
-		t.Fatalf("expected dns route outboundTag dns-out, got %v", rules[3]["outboundTag"])
+	if rules[2]["outboundTag"] != "dns-out" {
+		t.Fatalf("expected dns route outboundTag dns-out, got %v", rules[2]["outboundTag"])
 	}
 
 	// Verify dns-out outbound was auto-injected
@@ -775,9 +779,18 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 	for _, ob := range outbounds {
 		if ob["protocol"] == "freedom" {
 			checkedFreedom++
-			settings, ok := ob["settings"].(M)
-			if !ok || settings["domainStrategy"] != "ForceIPv4" {
-				t.Fatalf("freedom outbound %v domainStrategy = %v, want ForceIPv4", ob["tag"], settings)
+			if settings, ok := ob["settings"].(M); ok && settings != nil {
+				if _, deprecated := settings["domainStrategy"]; deprecated {
+					t.Fatalf("freedom outbound %v should not keep deprecated settings.domainStrategy", ob["tag"])
+				}
+			}
+			ss, ok := ob["streamSettings"].(M)
+			if !ok {
+				t.Fatalf("freedom outbound %v missing streamSettings", ob["tag"])
+			}
+			sockopt, ok := ss["sockopt"].(M)
+			if !ok || sockopt["domainStrategy"] != "ForceIPv4" {
+				t.Fatalf("freedom outbound %v sockopt.domainStrategy = %v, want ForceIPv4", ob["tag"], sockopt)
 			}
 		}
 	}

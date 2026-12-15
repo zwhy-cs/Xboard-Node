@@ -37,6 +37,7 @@ type Client struct {
 	machineID  int
 	httpClient *http.Client
 
+	mu         sync.Mutex
 	configETag string
 	userETag   string
 
@@ -80,7 +81,17 @@ func (c *Client) ForNode(nodeID int) *Client {
 // returns a full response instead of 304. Used by machine mode after a
 // pre-fetch to probe the transport type.
 func (c *Client) ResetConfigETag() {
+	c.mu.Lock()
 	c.configETag = ""
+	c.mu.Unlock()
+}
+
+// ResetUserETag clears the cached user ETag so the next GetUsers call returns
+// a full response instead of 304.
+func (c *Client) ResetUserETag() {
+	c.mu.Lock()
+	c.userETag = ""
+	c.mu.Unlock()
 }
 
 // Handshake calls the new v2 API to get WS config + initial data in one shot.
@@ -209,6 +220,16 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 					}
 					return StringOrArray(strings.Join(strs, "\n")), nil
 				}
+				// Handle PHP empty arrays [] serialized for struct/struct-pointer fields
+				// (e.g. "multiplex": [], "cert_config": [], "base_config": []).
+				if f.Kind() == reflect.Slice && reflect.ValueOf(v).Len() == 0 {
+					if t.Kind() == reflect.Ptr && t.Elem().Kind() == reflect.Struct {
+						return nil, nil
+					}
+					if t.Kind() == reflect.Struct {
+						return map[string]interface{}{}, nil
+					}
+				}
 				// Handle PHP array_filter object maps (e.g. {"0":"a","2":"b"}) -> []string
 				if t == reflect.TypeOf([]string{}) && f.Kind() == reflect.Map {
 					if m, ok := v.(map[string]interface{}); ok {
@@ -256,19 +277,29 @@ func (c *Client) userPath() string {
 
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
-	resp, err := c.doRequest("GET", c.configPath(), nil, c.configETag)
+	c.mu.Lock()
+	etag := c.configETag
+	c.mu.Unlock()
+
+	resp, err := c.doRequest("GET", c.configPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
 	// If the panel changed the node's protocol type while legacy node_type was
 	// pinned locally, v1 UniProxy returns 4xx/500 ("Server does not exist").
 	// Retry once without node_type so hot protocol changes recover automatically.
-	if resp.StatusCode >= 400 && c.machineID == 0 && c.nodeType != "" {
-		drainAndClose(resp.Body)
-		nlog.Core().Warn("get config failed with pinned node_type, retrying without node_type",
-			"node_id", c.nodeID, "old_node_type", c.nodeType, "status", resp.StatusCode)
+	c.mu.Lock()
+	oldNodeType := c.nodeType
+	shouldRetry := resp.StatusCode >= 400 && c.machineID == 0 && oldNodeType != ""
+	if shouldRetry {
 		c.nodeType = ""
 		c.configETag = ""
+	}
+	c.mu.Unlock()
+	if shouldRetry {
+		drainAndClose(resp.Body)
+		nlog.Core().Warn("get config failed with pinned node_type, retrying without node_type",
+			"node_id", c.nodeID, "old_node_type", oldNodeType, "status", resp.StatusCode)
 		resp, err = c.doRequest("GET", c.configPath(), nil, "")
 		if err != nil {
 			return nil, fmt.Errorf("get config retry: %w", err)
@@ -300,15 +331,21 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 		return nil, fmt.Errorf("invalid config: missing protocol")
 	}
 
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.configETag = etag
+	if newETag := resp.Header.Get("ETag"); newETag != "" {
+		c.mu.Lock()
+		c.configETag = newETag
+		c.mu.Unlock()
 	}
 	return &cfg, nil
 }
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	c.mu.Lock()
+	etag := c.userETag
+	c.mu.Unlock()
+
+	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
@@ -327,8 +364,10 @@ func (c *Client) GetUsers() ([]User, error) {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.userETag = etag
+	if newETag := resp.Header.Get("ETag"); newETag != "" {
+		c.mu.Lock()
+		c.userETag = newETag
+		c.mu.Unlock()
 	}
 	return usersResp.Users, nil
 }
@@ -370,8 +409,10 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 
 // ResetETags clears cached ETags, forcing full responses
 func (c *Client) ResetETags() {
+	c.mu.Lock()
 	c.configETag = ""
 	c.userETag = ""
+	c.mu.Unlock()
 }
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.
@@ -411,6 +452,10 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 
 // injectAuth writes authentication fields into a payload map.
 func (c *Client) injectAuth(m map[string]interface{}) {
+	c.mu.Lock()
+	nodeType := c.nodeType
+	c.mu.Unlock()
+
 	m["token"] = c.token
 	if c.machineID > 0 {
 		m["machine_id"] = c.machineID
@@ -419,14 +464,18 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 		}
 	} else {
 		m["node_id"] = c.nodeID
-		if c.nodeType != "" {
-			m["node_type"] = c.nodeType
+		if nodeType != "" {
+			m["node_type"] = nodeType
 		}
 	}
 }
 
 // authQuery builds URL query parameters for GET requests.
 func (c *Client) authQuery() url.Values {
+	c.mu.Lock()
+	nodeType := c.nodeType
+	c.mu.Unlock()
+
 	q := url.Values{}
 	q.Set("token", c.token)
 	if c.machineID > 0 {
@@ -436,8 +485,8 @@ func (c *Client) authQuery() url.Values {
 		}
 	} else {
 		q.Set("node_id", strconv.Itoa(c.nodeID))
-		if c.nodeType != "" {
-			q.Set("node_type", c.nodeType)
+		if nodeType != "" {
+			q.Set("node_type", nodeType)
 		}
 	}
 	return q

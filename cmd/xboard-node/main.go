@@ -28,6 +28,7 @@ var (
 func main() {
 	configPath := flag.String("c", "config.yml", "config file path")
 	showVersion := flag.Bool("v", false, "show version")
+	testConfig := flag.Bool("t", false, "test config file and exit")
 	flag.Parse()
 
 	if *showVersion {
@@ -46,6 +47,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
 		os.Exit(1)
 	}
+
+	if *testConfig {
+		if err := config.ValidateStartupLayout(instances); err != nil {
+			fmt.Fprintf(os.Stderr, "startup layout validation failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("config ok (%d instance(s))\n", len(instances))
+		os.Exit(0)
+	}
+
 	config.InitLogger(instances[0].Log)
 
 	// Apply runtime memory tuning before anything else allocates.

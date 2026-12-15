@@ -42,6 +42,17 @@ curl -fsSL https://raw.githubusercontent.com/zwhy-cs/Xboard-Node/dev/install.sh 
 curl -fsSL https://raw.githubusercontent.com/zwhy-cs/Xboard-Node/dev/install.sh | \
   sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
 
+# Upgrade existing Node mode or Machine mode installation (preserves config & credentials)
+sudo xbctl upgrade
+# Or via install.sh:
+curl -fsSL https://raw.githubusercontent.com/zwhy-cs/Xboard-Node/dev/install.sh | sudo bash -s -- upgrade
+
+# Complete uninstall (Node mode / Machine mode — removes service, binaries, configs, certs & data)
+sudo xbctl uninstall --purge --yes
+# Or via install.sh:
+curl -fsSL https://raw.githubusercontent.com/zwhy-cs/Xboard-Node/dev/install.sh | sudo bash -s -- uninstall --purge --yes
+```
+
 ## xbctl
 
 Run `xbctl` after installation for help. Common commands:
@@ -53,6 +64,8 @@ xbctl bind add-node --panel URL --token TOKEN --node-id 1
 xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
 xbctl bind remove-node --panel URL --node-id 1
 xbctl service restart
+xbctl upgrade                       # upgrade binaries & verify health (auto rollback on failure)
+xbctl uninstall --purge --yes       # completely remove service, binaries, configs & data
 ```
 
 ## Configuration

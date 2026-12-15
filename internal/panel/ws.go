@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -109,7 +110,8 @@ type WSClient struct {
 	connected atomic.Bool
 
 	// writeCh allows sending messages from outside the connect loop.
-	// It is set in connect() and cleared on disconnect.
+	// Protected by writeMu; set in connect() before marking connected and cleared on exit.
+	writeMu sync.RWMutex
 	writeCh chan wsMessage
 }
 
@@ -241,6 +243,18 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("auth failed: %s", errData.Message)
 	}
 
+	// writeCh decouples data collection from network I/O.
+	// Publish it before setting connected=true so concurrent senders never race.
+	writeCh := make(chan wsMessage, 16)
+	w.writeMu.Lock()
+	w.writeCh = writeCh
+	w.writeMu.Unlock()
+	defer func() {
+		w.writeMu.Lock()
+		w.writeCh = nil
+		w.writeMu.Unlock()
+	}()
+
 	if firstMsg.Event != "auth.success" {
 		// It might be a data event already (server pushed sync before auth.success)
 		// Process it and continue
@@ -256,11 +270,6 @@ func (w *WSClient) connect(ctx context.Context) error {
 	// We also use this timer to trigger periodic status pushes.
 	reportTicker := time.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
-
-	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
-	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
 
 	// Panel sends server pings every 55s; enforce a 130s read deadline so
 	// half-open TCP connections are detected promptly instead of hanging forever.
@@ -441,10 +450,30 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
 			return
 		}
+		if p.Nodes == nil {
+			p.Nodes = []MachineNode{}
+		}
 		event.Nodes = p.Nodes
 	}
 
 	w.onEvent(event)
+}
+
+func (w *WSClient) enqueueWrite(msg wsMessage) bool {
+	w.writeMu.RLock()
+	ch := w.writeCh
+	if ch == nil {
+		w.writeMu.RUnlock()
+		return false
+	}
+	select {
+	case ch <- msg:
+		w.writeMu.RUnlock()
+		return true
+	default:
+		w.writeMu.RUnlock()
+		return false
+	}
 }
 
 // SendDeviceReport sends local device snapshot to panel via WS.
@@ -476,10 +505,8 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 		Timestamp: time.Now().Unix(),
 	}
 
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping device report")
+	if !w.enqueueWrite(msg) {
+		nlog.Core().Warn("ws write channel full or closed, skipping device report")
 	}
 }
 
@@ -497,10 +524,8 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping node status")
+	if !w.enqueueWrite(msg) {
+		nlog.Core().Warn("ws write channel full or closed, skipping node status")
 	}
 }
 
@@ -516,9 +541,7 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 		Timestamp: time.Now().Unix(),
 	}
 
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
+	if !w.enqueueWrite(msg) {
+		nlog.Core().Warn("ws write channel full or closed, skipping raw message", "event", event)
 	}
 }

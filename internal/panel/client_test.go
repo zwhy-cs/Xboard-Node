@@ -335,3 +335,33 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
 	}
 }
+
+func TestDecodeWeakRaw_PHPEmptyArrayForStructAndMapFields(t *testing.T) {
+	rawJSON := `{
+		"protocol": "vless",
+		"server_port": 443,
+		"tls": 0,
+		"tls_settings": [],
+		"networkSettings": [],
+		"multiplex": [],
+		"cert_config": [],
+		"base_config": []
+	}`
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	var cfg NodeConfig
+	if err := decodeWeakRaw(raw, &cfg); err != nil {
+		t.Fatalf("decodeWeakRaw failed on PHP empty arrays: %v", err)
+	}
+	if cfg.Protocol != "vless" || cfg.ServerPort != 443 {
+		t.Fatalf("unexpected decoded config: %+v", cfg)
+	}
+	if cfg.Multiplex != nil {
+		t.Fatalf("expected nil Multiplex for [], got %+v", cfg.Multiplex)
+	}
+	if cfg.CertConfig != nil {
+		t.Fatalf("expected nil CertConfig for [], got %+v", cfg.CertConfig)
+	}
+}

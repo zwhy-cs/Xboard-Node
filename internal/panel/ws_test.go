@@ -335,3 +335,20 @@ func TestWSClient_SyncConfigDecodesPHPObjectMapAndCertMode(t *testing.T) {
 		t.Fatalf("expected cert_config.mode normalized to cert_mode=self, got %#v", cfg.CertConfig)
 	}
 }
+
+func TestWSClient_EmptySyncNodesDeliveredAsNonNilSlice(t *testing.T) {
+	raw := json.RawMessage(`{"nodes":[]}`)
+	var received []WSEvent
+	ws := NewWSClient("ws://127.0.0.1:1", "tok", 0, WSClientConfig{MachineID: 1}, func(event WSEvent) {
+		received = append(received, event)
+	}, nil, nil)
+
+	ws.handleMessage(wsMessage{Event: WSEventSyncNodes, Data: raw})
+
+	if len(received) != 1 {
+		t.Fatalf("expected 1 sync.nodes event, got %d", len(received))
+	}
+	if received[0].Nodes == nil || len(received[0].Nodes) != 0 {
+		t.Fatalf("expected non-nil empty Nodes slice, got %#v", received[0].Nodes)
+	}
+}

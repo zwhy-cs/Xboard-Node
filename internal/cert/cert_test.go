@@ -234,3 +234,110 @@ func TestACMEFingerprintEnvOrderStable(t *testing.T) {
 		t.Fatal("fingerprint not order-independent")
 	}
 }
+
+func TestReconfigure_SelfSignedRegeneratesOnDomainChangeAndReusesSameDomain(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	m := NewManager(config.CertConfig{
+		CertMode: "self",
+		Domain:   "a.example.com",
+		CertDir:  dir,
+	})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	certA := m.TLSCert()
+	if !certA.HasCert() {
+		t.Fatal("expected initial self-signed cert")
+	}
+
+	// Reconfiguring with the same domain should reuse the persisted cert.
+	changed, err := m.Reconfigure(ctx, config.CertConfig{
+		CertMode: "self",
+		Domain:   "a.example.com",
+		CertDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("Reconfigure(same domain) error = %v", err)
+	}
+	if changed {
+		t.Fatal("expected unchanged cert when reconfiguring same self-signed domain")
+	}
+
+	// Reconfiguring to a different domain must regenerate instead of reusing certA.
+	changed, err = m.Reconfigure(ctx, config.CertConfig{
+		CertMode: "self",
+		Domain:   "b.example.com",
+		CertDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("Reconfigure(new domain) error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true when self-signed domain changes")
+	}
+	leaf, err := parseLeafCertificate(m.TLSCert().CertPEM)
+	if err != nil {
+		t.Fatalf("parseLeafCertificate() error = %v", err)
+	}
+	if !certMatchesDomain(leaf, "b.example.com") {
+		t.Fatalf("expected regenerated cert to match b.example.com, got DNSNames=%v CN=%q", leaf.DNSNames, leaf.Subject.CommonName)
+	}
+}
+
+func TestReconfigure_ErrorRestoresPreviousCertAndConfig(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	m := NewManager(config.CertConfig{
+		CertMode: "self",
+		Domain:   "live.example.com",
+		CertDir:  dir,
+	})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	origTLS := m.TLSCert()
+
+	// Failing reconfigure (nonexistent file) must return error and keep origTLS intact.
+	changed, err := m.Reconfigure(ctx, config.CertConfig{
+		CertMode: "file",
+		CertFile: filepath.Join(dir, "missing.crt"),
+		KeyFile:  filepath.Join(dir, "missing.key"),
+		CertDir:  dir,
+	})
+	if err == nil {
+		t.Fatal("expected error for missing cert file")
+	}
+	if changed {
+		t.Fatal("expected changed=false on failed reconfigure")
+	}
+	if !pemEqual(m.TLSCert(), origTLS) {
+		t.Fatal("expected previous TLS cert to be restored after failed reconfigure")
+	}
+	if m.cfg.CertMode != "self" || m.cfg.Domain != "live.example.com" {
+		t.Fatalf("expected previous cfg restored, got %+v", m.cfg)
+	}
+}
+
+func TestReconfigure_DetectsChangeWhenTearingDownACMEToNone(t *testing.T) {
+	ctx := context.Background()
+	certPEM, keyPEM := generateSelfSignedPair(t, "acme.example.com")
+
+	m := NewManager(config.CertConfig{CertMode: "http", Domain: "acme.example.com"})
+	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
+	m.acmeStarted = true
+	m.acmeFingerprint = acmeFingerprint(m.cfg)
+
+	changed, err := m.Reconfigure(ctx, config.CertConfig{CertMode: "none"})
+	if err != nil {
+		t.Fatalf("Reconfigure(none) error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true when transitioning from ACME to none")
+	}
+	if m.HasCert() {
+		t.Fatal("expected cert material cleared after switching to none")
+	}
+}

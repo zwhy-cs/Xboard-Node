@@ -7,12 +7,14 @@ import (
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayCore "github.com/xtls/xray-core/core"
 	xraystats "github.com/xtls/xray-core/features/stats"
 	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/transport"
 	"golang.org/x/time/rate"
 )
 
@@ -222,11 +224,11 @@ func TestXrayDispatcherFallsBackToUserSpeedLimit(t *testing.T) {
 func TestXrayCapabilities(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	caps := x.Capabilities()
-	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking {
+	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking || !caps.ForceCloseUser {
 		t.Fatalf("unexpected positive xray capabilities: %+v", caps)
 	}
-	if caps.ForceCloseConnection || caps.ForceCloseUser {
-		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
+	if caps.ForceCloseConnection {
+		t.Fatalf("unexpected force-close-connection xray capability: %+v", caps)
 	}
 }
 
@@ -306,5 +308,37 @@ func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	}
 	if x.IsRunning() {
 		t.Fatal("expected xray to stop when last user is removed")
+	}
+}
+
+func TestUserDiff_UUIDChangeRemovesOldAndAddsNew(t *testing.T) {
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "old-uuid"}}
+	newUsers := []model.UserSpec{{ID: 1, UUID: "new-uuid"}}
+
+	toAdd, toRemove := kernel.UserDiff(oldUsers, newUsers)
+	if len(toRemove) != 1 || toRemove[0].ID != 1 || toRemove[0].UUID != "old-uuid" {
+		t.Fatalf("toRemove = %+v, want old-uuid entry", toRemove)
+	}
+	if len(toAdd) != 1 || toAdd[0].ID != 1 || toAdd[0].UUID != "new-uuid" {
+		t.Fatalf("toAdd = %+v, want new-uuid entry", toAdd)
+	}
+}
+
+func TestXrayCloseUserConnectionsInterruptsDispatcher(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	ld := newTestDispatcher()
+	x.limitDispatcher = ld
+	x.protocol = "trojan"
+	x.updateDispatcherLimits([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
+
+	r := &interruptTrackingReader{}
+	w := &interruptTrackingWriter{}
+	ld.trackLink(&transport.Link{Reader: r, Writer: w}, userEmail(1), "1.2.3.4", true, nil, context.Background())
+
+	if err := x.CloseUserConnections(context.Background(), "old-uuid"); err != nil {
+		t.Fatalf("CloseUserConnections() error = %v", err)
+	}
+	if !r.interrupted.Load() || !w.interrupted.Load() {
+		t.Fatalf("expected active connection to be interrupted for old-uuid")
 	}
 }

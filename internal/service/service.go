@@ -35,7 +35,10 @@ type Service struct {
 	tracker      *tracker.Tracker
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
-	cert         *cert.Manager
+	cert                *cert.Manager
+	localCertCfg        config.CertConfig
+	localKernelLogLevel string
+	panelCertActive     bool
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -151,7 +154,9 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		tracker:      tracker.New(),
 		limiter:      l,
 		speedTracker: st,
-		cert:         certMgr,
+		cert:                certMgr,
+		localCertCfg:        cfg.Cert,
+		localKernelLogLevel: cfg.Kernel.LogLevel,
 		wsEvents:     make(chan controlplane.Event, 16),
 		wsStatusCh:   make(chan controlplane.StatusChange, 4),
 		pullResults:  make(chan pullResult, 1),
@@ -174,7 +179,7 @@ func (s *Service) Run(ctx context.Context) error {
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
 	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
-	pullInterval := time.Duration(s.pullInterval) * time.Second
+	pullInterval := time.Duration(math.Max(float64(s.pullInterval), 5)) * time.Second
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
 	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
@@ -212,12 +217,14 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
-			// When WebSocket is connected, skip REST polling entirely.
-			// Config/user updates arrive via WS push.
+			// Poll via ETag-conditional REST requests. When WebSocket is connected,
+			// unchanged state returns a lightweight 304 Not Modified, while acting as
+			// a safety net for any update not delivered over WS.
 			if s.wsClient != nil && s.wsClient.IsConnected() {
-				continue
+				nlog.Core().Debug("reconciling from API (ws connected, ETag conditional)")
+			} else {
+				nlog.Core().Debug("polling from API (ws not connected)")
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
 			s.pullViaAPIAsync(ctx)
 
 		case result := <-s.pullResults:
@@ -298,13 +305,16 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
+	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
+		return fmt.Errorf("apply remote overrides: %w", err)
+	}
+
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
 	}
 
-	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
 	}
@@ -313,21 +323,42 @@ func (s *Service) initialSetup(ctx context.Context) error {
 }
 
 // applyRemoteOverrides updates service-level settings (log level, cert config)
-// from the panel's NodeConfig. Returns true if cert paths changed (kernel restart needed).
-func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) bool {
+// from the panel's NodeConfig. Returns whether cert material changed and any
+// error encountered while applying the runtime cert configuration.
+func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) (bool, error) {
 	if nc == nil {
-		return false
+		return false, nil
 	}
 
 	// Dynamic Log Level (Kernel)
-	if nc.KernelLogLevel != "" && nc.KernelLogLevel != s.cfg.Kernel.LogLevel {
-		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", nc.KernelLogLevel)
-		s.cfg.Kernel.LogLevel = nc.KernelLogLevel
+	targetLogLevel := s.localKernelLogLevel
+	if nc.KernelLogLevel != "" {
+		targetLogLevel = nc.KernelLogLevel
+	}
+	if targetLogLevel != "" && targetLogLevel != s.cfg.Kernel.LogLevel {
+		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", targetLogLevel)
+		s.cfg.Kernel.LogLevel = targetLogLevel
 	}
 
-	// Certificate configuration from panel (panel-first: takes precedence over local config)
+	// Certificate configuration from panel (panel-first: takes precedence over local config).
+	// If the panel previously supplied cert_config and later cleared it (e.g. switched
+	// cert_mode to "none"), restore the local baseline cert configuration so stale
+	// certs / ACME loops are torn down cleanly.
 	if nc.CertConfig != nil {
-		return s.applyNodeCert(ctx, nc.CertConfig)
+		changed, err := s.applyNodeCert(ctx, nc.CertConfig)
+		if err != nil {
+			return false, err
+		}
+		s.panelCertActive = true
+		return changed, nil
+	}
+	if s.panelCertActive {
+		changed, err := s.applyNodeCert(ctx, &s.localCertCfg)
+		if err != nil {
+			return false, err
+		}
+		s.panelCertActive = false
+		return changed, nil
 	}
 
 	// Legacy fields (deprecated: prefer cert_config)
@@ -339,14 +370,16 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		s.cfg.Cert.Domain = nc.Domain
 	}
 
-	return false
+	return false, nil
 }
 
-// applyPanelCert converts a panel CertConfig into the local config format and
-// reconfigures the cert manager. Reports whether cert paths changed.
-func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) bool {
+// applyNodeCert applies a runtime CertConfig to the cert manager.
+// Reports whether cert material changed and returns any reconfigure error so
+// callers can roll back config state and schedule retry instead of silently
+// running with stale/missing TLS material.
+func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) (bool, error) {
 	if newCfg == nil {
-		return false
+		return false, nil
 	}
 	cfgCopy := *newCfg
 	cfgCopy.CertDir = s.cfg.Cert.CertDir
@@ -354,7 +387,7 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 	changed, err := s.cert.Reconfigure(ctx, cfgCopy)
 	if err != nil {
 		nlog.Core().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
-		return false
+		return false, err
 	}
 	s.cfg.Cert = cfgCopy
 	if changed {
@@ -365,7 +398,7 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 			nlog.Core().Info(msg)
 		}
 	}
-	return changed
+	return changed, nil
 }
 
 // startWSClient starts the push client goroutine if a client is configured.
@@ -526,6 +559,15 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 	}
 }
 
+func (s *Service) resetSourceETags() {
+	if s.source == nil {
+		return
+	}
+	if resetter, ok := s.source.(interface{ ResetETags() }); ok {
+		resetter.ResetETags()
+	}
+}
+
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
@@ -541,7 +583,14 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
+		s.resetSourceETags()
+		certChanged, err := s.applyRemoteOverrides(ctx, event.Config)
+		if err != nil {
+			nlog.Core().Warn("ws remote overrides failed, keeping previous config for retry", "error", err)
+			return
+		}
 		// Keep nodeLog aligned whenever protocol or port changes.
+		prevNodeLog := s.nodeLog
 		s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		s.metricsMu.Lock()
 		prevConfig := s.lastConfig
@@ -551,12 +600,16 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		prevHash := s.lastConfigHash
 		s.lastConfigHash = newConfigHash
 		s.nodeLog.Info(fmt.Sprintf("config update received via ws, %d users", userCount))
-		s.applyRemoteOverrides(ctx, event.Config)
 		if !s.applyChanges(ctx, true, false) {
 			s.metricsMu.Lock()
 			s.lastConfig = prevConfig
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevHash
+			s.nodeLog = prevNodeLog
+			if certChanged && prevConfig != nil {
+				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
+			}
+			s.resetSourceETags()
 		}
 
 	case controlplane.EventSyncUsers:
@@ -567,6 +620,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newHash == s.lastUserHash {
 			return
 		}
+		s.resetSourceETags()
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users updated, %d users", len(event.Users)))
 		}
@@ -576,6 +630,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if len(event.DeltaUsers) == 0 {
 			return
 		}
+		s.resetSourceETags()
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
@@ -652,19 +707,32 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	var (
-		prevConfig *model.NodeSpec
-		prevHash   string
-		configSet  bool
+		prevConfig          *model.NodeSpec
+		prevHash            string
+		prevNodeLog         *nlog.NodeLog
+		configSet           bool
+		overrideCertChanged bool
 	)
+
+	if result.config != nil && result.configHash == s.lastConfigHash && !result.certChanged {
+		result.config = nil
+	}
 
 	if result.config != nil {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
+			s.resetSourceETags()
+			result.config = nil
+		} else if certChanged, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
+			nlog.Core().Warn("poll remote overrides failed, keeping previous config for retry", "error", err)
+			s.resetSourceETags()
 			result.config = nil
 		} else {
 			configChanged = true
 			configSet = true
+			overrideCertChanged = certChanged
 			// Update node logger whenever protocol or port changes.
+			prevNodeLog = s.nodeLog
 			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			s.metricsMu.Lock()
 			prevConfig = s.lastConfig
@@ -674,9 +742,6 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			prevHash = s.lastConfigHash
 			s.lastConfigHash = result.configHash
 			s.nodeLog.Info(fmt.Sprintf("config update received via poll, %d users", userCount))
-			if s.applyRemoteOverrides(ctx, result.config) {
-				configChanged = true
-			}
 		}
 	}
 
@@ -696,6 +761,11 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.lastConfig = prevConfig
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevHash
+			s.nodeLog = prevNodeLog
+			if overrideCertChanged && prevConfig != nil {
+				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
+			}
+			s.resetSourceETags()
 		}
 	}
 }
@@ -827,27 +897,25 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 }
 
 // applyUserDelta applies an incremental user change (add or remove) directly
-// via the kernel's atomic user API. Kernel updates run before updateUserState.
+// via the kernel's atomic user API. Limiter state is prepared before mutating
+// the kernel so newly admitted connections immediately observe updated limits.
 func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers []model.UserSpec) {
 	switch action {
 	case "add":
 		// Defensive check for empty or nil deltaUsers
-		if deltaUsers == nil || len(deltaUsers) == 0 {
+		if len(deltaUsers) == 0 {
 			return
 		}
 		merged := mergeUsers(s.lastUsers, deltaUsers)
 
-		if !s.ensureRunning() {
-			return
-		}
-
-		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
-					break
+		if !s.kernel.IsRunning() {
+			prevUsers, prevHash := s.prepareUserState(merged)
+			if s.lastConfig != nil {
+				if !s.startKernel(s.lastConfig, merged) {
+					s.restoreUserState(prevUsers, prevHash)
 				}
 			}
+			return
 		}
 
 		prevUsers, prevHash := s.prepareUserState(merged)
@@ -866,12 +934,13 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 
 	case "remove":
 		// Defensive check for empty or nil deltaUsers
-		if deltaUsers == nil || len(deltaUsers) == 0 {
+		if len(deltaUsers) == 0 {
 			return
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
+			s.updateUserState(filtered)
 			return
 		}
 
@@ -884,6 +953,9 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				s.restoreUserState(prevUsers, prevHash)
 				return
 			}
+		}
+		if len(filtered) == 0 {
+			s.appliedState.Users = nil
 		}
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))

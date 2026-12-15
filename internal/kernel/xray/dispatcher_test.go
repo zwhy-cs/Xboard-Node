@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
@@ -310,5 +311,95 @@ func TestLimitDispatcher_ResolveSpeedLimiterCallbackAndFallback(t *testing.T) {
 	})
 	if got := ld.resolveSpeedLimiter(email); got != shared {
 		t.Fatal("expected shared limiter from speedLimitFunc")
+	}
+}
+
+type interruptTrackingReader struct {
+	interrupted atomic.Bool
+}
+
+func (r *interruptTrackingReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, nil }
+func (r *interruptTrackingReader) Interrupt()                                { r.interrupted.Store(true) }
+
+type interruptTrackingWriter struct {
+	interrupted atomic.Bool
+}
+
+func (w *interruptTrackingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error { return nil }
+func (w *interruptTrackingWriter) Interrupt()                                { w.interrupted.Store(true) }
+
+func TestLimitDispatcher_CloseUserInterruptsActiveConnections(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimitsWithUUID(
+		map[string]int{email: 1},
+		map[string]string{email: "old-uuid"},
+		map[string]int{email: 1},
+		nil,
+	)
+
+	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("expected initial connection to be allowed")
+	}
+
+	r := &interruptTrackingReader{}
+	w := &interruptTrackingWriter{}
+	link := &transport.Link{Reader: r, Writer: w}
+	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
+
+	if got := ld.connCount.Load(); got != 1 {
+		t.Fatalf("connCount = %d, want 1", got)
+	}
+
+	closed := ld.CloseUser(email)
+	if closed != 1 {
+		t.Fatalf("CloseUser() closed = %d, want 1", closed)
+	}
+	if !r.interrupted.Load() || !w.interrupted.Load() {
+		t.Fatalf("expected both reader and writer to be interrupted: r=%v w=%v", r.interrupted.Load(), w.interrupted.Load())
+	}
+	if got := ld.connCount.Load(); got != 0 {
+		t.Fatalf("connCount after CloseUser = %d, want 0", got)
+	}
+}
+
+func TestLimitDispatcher_VerifyActiveUserRejectsRevokedAndRotatedCredentials(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	oldAcc := &trojan.MemoryAccount{Password: "old-uuid", Key: trojanHexSha224("old-uuid")}
+	newAcc := &trojan.MemoryAccount{Password: "new-uuid", Key: trojanHexSha224("new-uuid")}
+
+	// Initial valid credentials should pass.
+	ld.UpdateLimitsWithAccounts(
+		map[string]int{email: 1},
+		map[string]string{email: "old-uuid"},
+		map[string]protocol.Account{email: oldAcc},
+		nil,
+		nil,
+	)
+	if err := ld.verifyActiveUser(email, oldAcc); err != nil {
+		t.Fatalf("expected initial credentials to pass, got %v", err)
+	}
+
+	// After subscription reset (UUID rotation), old credentials must be rejected
+	// while new credentials pass.
+	ld.UpdateLimitsWithAccounts(
+		map[string]int{email: 1},
+		map[string]string{email: "new-uuid"},
+		map[string]protocol.Account{email: newAcc},
+		nil,
+		nil,
+	)
+	if err := ld.verifyActiveUser(email, oldAcc); err == nil {
+		t.Fatal("expected rotated-out old credentials to be rejected")
+	}
+	if err := ld.verifyActiveUser(email, newAcc); err != nil {
+		t.Fatalf("expected new credentials to pass, got %v", err)
+	}
+
+	// After user removal, user must be rejected even with nil account.
+	ld.UpdateLimitsWithAccounts(map[string]int{}, map[string]string{}, map[string]protocol.Account{}, nil, nil)
+	if err := ld.verifyActiveUser(email, nil); err == nil {
+		t.Fatal("expected revoked user to be rejected")
 	}
 }

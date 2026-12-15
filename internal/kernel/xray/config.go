@@ -27,20 +27,30 @@ func fixedDNSConfig() M {
 	}
 }
 
-// enforceFreedomIPv4 ensures every freedom outbound uses ForceIPv4 so all
-// direct connections strictly resolve IPv4 through the fixed Xray DNS.
+// enforceFreedomIPv4 ensures every freedom outbound uses
+// streamSettings.sockopt.domainStrategy = "ForceIPv4" (the upstream xray-core
+// v26 non-deprecated setting) so all direct connections strictly resolve IPv4
+// through the fixed Xray DNS (8.8.8.8, 8.8.4.4).
 func enforceFreedomIPv4(outbounds []M) {
 	for _, ob := range outbounds {
 		proto, _ := ob["protocol"].(string)
 		if !strings.EqualFold(strings.TrimSpace(proto), "freedom") {
 			continue
 		}
-		settings, ok := ob["settings"].(M)
-		if !ok || settings == nil {
-			settings = M{}
-			ob["settings"] = settings
+		if settings, ok := ob["settings"].(M); ok && settings != nil {
+			delete(settings, "domainStrategy")
 		}
-		settings["domainStrategy"] = "ForceIPv4"
+		ss, ok := ob["streamSettings"].(M)
+		if !ok || ss == nil {
+			ss = M{}
+			ob["streamSettings"] = ss
+		}
+		sockopt, ok := ss["sockopt"].(M)
+		if !ok || sockopt == nil {
+			sockopt = M{}
+			ss["sockopt"] = sockopt
+		}
+		sockopt["domainStrategy"] = "ForceIPv4"
 	}
 }
 
@@ -68,8 +78,11 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		outbounds = append([]M{{
 			"protocol": "freedom",
 			"tag":      "direct",
-			"settings": M{
-				"domainStrategy": "ForceIPv4",
+			"settings": M{},
+			"streamSettings": M{
+				"sockopt": M{
+					"domainStrategy": "ForceIPv4",
+				},
 			},
 		}}, outbounds...)
 	}
@@ -169,8 +182,8 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 }
 
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.
-// Merge strategy (compatible with V2bX/XrayR custom DNS etc.):
-//   - dns: custom replaces auto-generated
+// Merge strategy:
+//   - dns: ignored (fixed globally to IPv4-only 8.8.8.8 / 8.8.4.4)
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
 //   - other top-level keys (api, transport, etc.): custom overrides
@@ -923,8 +936,12 @@ func parseStringSlice(v any) []string {
 	}
 }
 
+// buildRouting produces Xray's routing object using Xray's official default
+// configuration (domainStrategy: "AsIs", rules: [], unmatched traffic falls
+// through to the first outbound). Panel and custom rules are appended only
+// when explicitly configured.
 func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any) M {
-	var xrayRules []M
+	xrayRules := make([]M, 0, len(customRouteRules)+len(customRules)+len(rules))
 
 	// Structured custom routes take the highest priority for panel-managed overrides.
 	for _, rule := range customRouteRules {
@@ -938,25 +955,6 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 	for _, cr := range customRules {
 		xrayRules = append(xrayRules, M(cr))
 	}
-
-	// Default private/loopback CIDR blocklist to prevent SSRF.
-	xrayRules = append(xrayRules, M{
-		"type": "field",
-		"ip": []string{
-			"10.0.0.0/8",
-			"100.64.0.0/10",
-			"127.0.0.0/8",
-			"169.254.0.0/16",
-			"172.16.0.0/12",
-			"192.0.0.0/24",
-			"192.168.0.0/16",
-			"198.18.0.0/15",
-			"fc00::/7",
-			"fe80::/10",
-			"::1/128",
-		},
-		"outboundTag": "block",
-	})
 
 	for _, rule := range rules {
 		xrayRules = append(xrayRules, compilePanelRouteRule(rule)...)

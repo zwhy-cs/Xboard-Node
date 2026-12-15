@@ -76,6 +76,12 @@ func (p *MachinePanelControlPlane) Initial(
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
+	if bootstrap.PushInterval == 0 && configSnapshot.BaseConfig.PushInterval > 0 {
+		bootstrap.PushInterval = configSnapshot.BaseConfig.PushInterval
+	}
+	if bootstrap.PullInterval == 0 && configSnapshot.BaseConfig.PullInterval > 0 {
+		bootstrap.PullInterval = configSnapshot.BaseConfig.PullInterval
+	}
 	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config normalize: %w", err)
@@ -142,4 +148,8 @@ func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[in
 func (p *MachinePanelControlPlane) Metrics() APIMetrics {
 	api := p.client.SnapshotMetrics()
 	return APIMetrics{Success: api.Success, Failure: api.Failure}
+}
+
+func (p *MachinePanelControlPlane) ResetETags() {
+	p.client.ResetETags()
 }

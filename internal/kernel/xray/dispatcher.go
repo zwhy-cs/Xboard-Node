@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
@@ -52,9 +53,10 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 		return orig, nil
 	}
 	ld := &LimitDispatcher{
-		inner:      orig,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
+		inner:       orig,
+		innerDisp:   inner,
+		limitedIPs:  make(map[string]map[string]int),
+		activeConns: make(map[string]map[uint64]func()),
 	}
 	globalLimitDispatcher.Store(ld)
 	nlog.Core().Debug("xray: limit dispatcher installed")
@@ -81,12 +83,20 @@ type LimitDispatcher struct {
 	// limitedUsers: users with device limit > 0, protected by mu.
 	// Needs deterministic IP ordering for kick decisions.
 	mu             sync.RWMutex
-	limitedIPs     map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits   map[string]int            // email → max devices
-	speedLimits    map[string]int            // email → Mbps (fallback when speedLimitFunc is nil)
-	emailToUID     map[string]int            // email → panel user ID
-	emailToUUID    map[string]string         // email → user UUID (for speedLimitFunc lookup)
+	limitedIPs     map[string]map[string]int   // email → sourceIP → refcount
+	deviceLimits   map[string]int              // email → max devices
+	speedLimits    map[string]int              // email → Mbps (fallback when speedLimitFunc is nil)
+	emailToUID     map[string]int              // email → panel user ID
+	emailToUUID    map[string]string           // email → user UUID (for speedLimitFunc lookup)
+	validAccounts  map[string]protocol.Account // email → current valid account (rejects rotated credentials)
+	hasUserPolicy  bool                        // true once UpdateLimits* has populated active users
 	speedLimitFunc func(string) *rate.Limiter
+
+	// activeConns tracks currently open links per user email so removed or
+	// subscription-reset users have their active connections interrupted immediately.
+	activeConnsMu sync.Mutex
+	activeConns   map[string]map[uint64]func()
+	nextConnID    atomic.Uint64
 
 	// fallbackLimiters caches per-email *rate.Limiter when speedLimitFunc is nil.
 	fallbackLimiters sync.Map // email → *rate.Limiter
@@ -158,15 +168,25 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
 	d.connCount.Add(1)
+	connID := d.nextConnID.Add(1)
 	var closed atomic.Bool
 	onClose := func() {
 		if closed.CompareAndSwap(false, true) {
+			d.unregisterConn(email, connID)
 			if isTCP {
 				d.delConn(email, sourceIP)
 			}
 			d.connCount.Add(-1)
 		}
 	}
+
+	d.registerConnWithID(email, connID, func() {
+		common.Interrupt(downlinkReader)
+		common.Interrupt(uplinkWriter)
+		common.Interrupt(uplinkReader)
+		common.Interrupt(downlinkWriter)
+		onClose()
+	})
 
 	inboundLink := &transport.Link{
 		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
@@ -233,6 +253,11 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		return "", "", false, nil
 	}
 	email = si.User.Email
+	if err := d.verifyActiveUser(email, si.User.Account); err != nil {
+		nlog.Core().Debug("xray: rejected stale or revoked user session", "email", email, "error", err)
+		return "", "", false, err
+	}
+
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
 
@@ -243,15 +268,41 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	return email, sourceIP, isTCP, nil
 }
 
+// verifyActiveUser ensures the session's user is still authorized and that
+// already-authenticated multiplexed/QUIC sessions cannot continue opening new
+// streams after a subscription reset (UUID rotation) or user removal.
+func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Account) error {
+	d.mu.RLock()
+	hasPolicy := d.hasUserPolicy
+	uid := d.emailToUID[email]
+	expectedAcc := d.validAccounts[email]
+	d.mu.RUnlock()
+
+	if !hasPolicy {
+		return nil
+	}
+	if uid == 0 {
+		return errors.New("user revoked: " + email)
+	}
+	if account != nil && expectedAcc != nil && !expectedAcc.Equals(account) {
+		return errors.New("user credentials invalidated: " + email)
+	}
+	return nil
+}
+
 // trackLink wraps link.Writer for connection lifecycle tracking (and optional
 // rate limiting) without touching link.Reader, keeping mux/XUDP compatible.
 // Returns the idempotent release callback.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) func() {
 	d.connCount.Add(1)
+	connID := d.nextConnID.Add(1)
+	origReader := link.Reader
+	origWriter := link.Writer
 
 	var closed atomic.Bool
 	onClose := func() {
 		if closed.CompareAndSwap(false, true) {
+			d.unregisterConn(email, connID)
 			if isTCP {
 				d.delConn(email, sourceIP)
 			}
@@ -259,13 +310,89 @@ func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string
 		}
 	}
 
+	d.registerConnWithID(email, connID, func() {
+		common.Interrupt(origReader)
+		common.Interrupt(origWriter)
+		onClose()
+	})
+
 	link.Writer = &closeTrackingWriter{
-		Writer:  link.Writer,
+		Writer:  origWriter,
 		ctx:     ctx,
 		limiter: lim,
 		onClose: onClose,
 	}
 	return onClose
+}
+
+func (d *LimitDispatcher) registerConnWithID(email string, connID uint64, kick func()) {
+	d.activeConnsMu.Lock()
+	if d.activeConns == nil {
+		d.activeConns = make(map[string]map[uint64]func())
+	}
+	conns := d.activeConns[email]
+	if conns == nil {
+		conns = make(map[uint64]func())
+		d.activeConns[email] = conns
+	}
+	conns[connID] = kick
+	d.activeConnsMu.Unlock()
+}
+
+func (d *LimitDispatcher) unregisterConn(email string, connID uint64) {
+	d.activeConnsMu.Lock()
+	if conns, ok := d.activeConns[email]; ok {
+		delete(conns, connID)
+		if len(conns) == 0 {
+			delete(d.activeConns, email)
+		}
+	}
+	d.activeConnsMu.Unlock()
+}
+
+// CloseUser immediately interrupts all currently tracked active connections
+// for the given user email.
+func (d *LimitDispatcher) CloseUser(email string) int {
+	if email == "" {
+		return 0
+	}
+	d.activeConnsMu.Lock()
+	conns := d.activeConns[email]
+	delete(d.activeConns, email)
+	kicks := make([]func(), 0, len(conns))
+	for _, fn := range conns {
+		kicks = append(kicks, fn)
+	}
+	d.activeConnsMu.Unlock()
+
+	for _, fn := range kicks {
+		fn()
+	}
+	return len(kicks)
+}
+
+// CloseUserByUUID immediately interrupts all active connections matching the
+// given user UUID (covering both "user@<id>" email keys and raw UUID keys).
+func (d *LimitDispatcher) CloseUserByUUID(targetUUID string) int {
+	if targetUUID == "" {
+		return 0
+	}
+	emails := map[string]struct{}{
+		targetUUID: {},
+	}
+	d.mu.RLock()
+	for email, u := range d.emailToUUID {
+		if u == targetUUID {
+			emails[email] = struct{}{}
+		}
+	}
+	d.mu.RUnlock()
+
+	closed := 0
+	for email := range emails {
+		closed += d.CloseUser(email)
+	}
+	return closed
 }
 
 // ─── features.Feature (delegated) ───────────────────────────────────────────
@@ -296,15 +423,21 @@ func (d *LimitDispatcher) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 }
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, speedLimits map[string]int) {
-	d.UpdateLimitsWithUUID(emailToUID, nil, deviceLimits, speedLimits)
+	d.UpdateLimitsWithAccounts(emailToUID, nil, nil, deviceLimits, speedLimits)
 }
 
 func (d *LimitDispatcher) UpdateLimitsWithUUID(emailToUID map[string]int, emailToUUID map[string]string, deviceLimits, speedLimits map[string]int) {
+	d.UpdateLimitsWithAccounts(emailToUID, emailToUUID, nil, deviceLimits, speedLimits)
+}
+
+func (d *LimitDispatcher) UpdateLimitsWithAccounts(emailToUID map[string]int, emailToUUID map[string]string, validAccounts map[string]protocol.Account, deviceLimits, speedLimits map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.emailToUUID = emailToUUID
+	d.validAccounts = validAccounts
 	d.deviceLimits = deviceLimits
 	d.speedLimits = speedLimits
+	d.hasUserPolicy = true
 	d.mu.Unlock()
 
 	// Refresh or remove cached fallback limiters when speed limits change.
@@ -369,6 +502,10 @@ func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
 	d.limitedIPs = make(map[string]map[string]int)
 	d.mu.Unlock()
+
+	d.activeConnsMu.Lock()
+	d.activeConns = make(map[string]map[uint64]func())
+	d.activeConnsMu.Unlock()
 
 	// Clear unlimited IPs
 	d.unlimitedIPs.Range(func(key, _ interface{}) bool {

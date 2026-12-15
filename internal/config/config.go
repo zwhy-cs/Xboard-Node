@@ -551,7 +551,11 @@ func (c *Config) inheritFrom(parent *Config) {
 }
 
 func (c *Config) setDefaultsFrom(baseDir string) {
-	if c.Kernel.Type == "" {
+	switch strings.ToLower(strings.TrimSpace(c.Kernel.Type)) {
+	case "", "xray", "xray-core":
+		c.Kernel.Type = "xray"
+	case "auto", "singbox", "sing-box":
+		nlog.Core().Warn("config: migrating legacy kernel.type to xray", "old", c.Kernel.Type)
 		c.Kernel.Type = "xray"
 	}
 	if c.Kernel.ConfigDir == "" {

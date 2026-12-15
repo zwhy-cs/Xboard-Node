@@ -60,6 +60,12 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial user fetch: %w", err)
 	}
+	if bootstrap.PushInterval == 0 && configSnapshot.BaseConfig.PushInterval > 0 {
+		bootstrap.PushInterval = configSnapshot.BaseConfig.PushInterval
+	}
+	if bootstrap.PullInterval == 0 && configSnapshot.BaseConfig.PullInterval > 0 {
+		bootstrap.PullInterval = configSnapshot.BaseConfig.PullInterval
+	}
 	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial config normalize: %w", err)
@@ -118,6 +124,10 @@ func (p *PanelControlPlane) ReportDevices(push PushClient, devices map[int][]str
 func (p *PanelControlPlane) Metrics() APIMetrics {
 	api := p.client.SnapshotMetrics()
 	return APIMetrics{Success: api.Success, Failure: api.Failure}
+}
+
+func (p *PanelControlPlane) ResetETags() {
+	p.client.ResetETags()
 }
 
 func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange, wsURL string) PushClient {
