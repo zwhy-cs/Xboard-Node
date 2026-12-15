@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,8 +170,27 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 	return c.postJSON("/api/v2/server/report", payload)
 }
 
+// normalizeCertConfigMap normalizes legacy cert_config.mode -> cert_mode in
+// decoded JSON maps before mapstructure runs (mapstructure skips UnmarshalJSON).
+func normalizeCertConfigMap(raw map[string]interface{}) {
+	if raw == nil {
+		return
+	}
+	if cc, ok := raw["cert_config"].(map[string]interface{}); ok {
+		if _, has := cc["cert_mode"]; !has {
+			if m, ok := cc["mode"]; ok {
+				cc["cert_mode"] = m
+			}
+		}
+	}
+	if cfgMap, ok := raw["config"].(map[string]interface{}); ok {
+		normalizeCertConfigMap(cfgMap)
+	}
+}
+
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
 func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
+	normalizeCertConfigMap(input)
 	config := &mapstructure.DecoderConfig{
 		Metadata:         nil,
 		Result:           output,
@@ -188,6 +208,25 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 						}
 					}
 					return StringOrArray(strings.Join(strs, "\n")), nil
+				}
+				// Handle PHP array_filter object maps (e.g. {"0":"a","2":"b"}) -> []string
+				if t == reflect.TypeOf([]string{}) && f.Kind() == reflect.Map {
+					if m, ok := v.(map[string]interface{}); ok {
+						keys := make([]string, 0, len(m))
+						for k := range m {
+							keys = append(keys, k)
+						}
+						sort.Strings(keys)
+						out := make([]string, 0, len(keys))
+						for _, k := range keys {
+							if s, ok := m[k].(string); ok {
+								out = append(out, s)
+							} else if m[k] != nil {
+								out = append(out, fmt.Sprintf("%v", m[k]))
+							}
+						}
+						return out, nil
+					}
 				}
 				return v, nil
 			},
@@ -220,6 +259,20 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	resp, err := c.doRequest("GET", c.configPath(), nil, c.configETag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
+	}
+	// If the panel changed the node's protocol type while legacy node_type was
+	// pinned locally, v1 UniProxy returns 4xx/500 ("Server does not exist").
+	// Retry once without node_type so hot protocol changes recover automatically.
+	if resp.StatusCode >= 400 && c.machineID == 0 && c.nodeType != "" {
+		drainAndClose(resp.Body)
+		nlog.Core().Warn("get config failed with pinned node_type, retrying without node_type",
+			"node_id", c.nodeID, "old_node_type", c.nodeType, "status", resp.StatusCode)
+		c.nodeType = ""
+		c.configETag = ""
+		resp, err = c.doRequest("GET", c.configPath(), nil, "")
+		if err != nil {
+			return nil, fmt.Errorf("get config retry: %w", err)
+		}
 	}
 	defer drainAndClose(resp.Body)
 

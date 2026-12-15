@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 	_ "unsafe"
 
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
@@ -16,6 +17,8 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -59,22 +62,34 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 }
 
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
-// admission checks before a request is dispatched into xray-core.
+// device limits, per-user speed limits, and connection lifecycle tracking
+// against unmodified upstream github.com/xtls/xray-core.
 //
-// It intentionally does NOT mutate transport.Link.Reader/Writer. Xray's
-// mux/XUDP close path requires the original concrete *pipe.Reader to remain
-// intact, so the dispatcher is limited to gate-keeping and safe connection
-// lifecycle bookkeeping.
+// Compatibility note:
+// Xray's mux/XUDP close path performs a concrete type assertion
+// `s.input.(*pipe.Reader)` on the Reader returned by Dispatch().
+// Therefore Dispatch() NEVER wraps the returned inboundLink.Reader:
+//   - For unlimited users, Dispatch() delegates directly to innerDisp.Dispatch()
+//     and wraps only inboundLink.Writer for lifecycle tracking.
+//   - For speed-limited users, Dispatch() allocates a pair of native pipes,
+//     returns the raw *pipe.Reader to the caller (keeping mux/XUDP intact),
+//     and applies rate limiting to both directions via innerDisp.DispatchLink().
 type LimitDispatcher struct {
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
 	// limitedUsers: users with device limit > 0, protected by mu.
 	// Needs deterministic IP ordering for kick decisions.
-	mu           sync.RWMutex
-	limitedIPs   map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits map[string]int            // email → max devices
-	emailToUID   map[string]int            // email → panel user ID
+	mu             sync.RWMutex
+	limitedIPs     map[string]map[string]int // email → sourceIP → refcount
+	deviceLimits   map[string]int            // email → max devices
+	speedLimits    map[string]int            // email → Mbps (fallback when speedLimitFunc is nil)
+	emailToUID     map[string]int            // email → panel user ID
+	emailToUUID    map[string]string         // email → user UUID (for speedLimitFunc lookup)
+	speedLimitFunc func(string) *rate.Limiter
+
+	// fallbackLimiters caches per-email *rate.Limiter when speedLimitFunc is nil.
+	fallbackLimiters sync.Map // email → *rate.Limiter
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
@@ -108,18 +123,79 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return nil, err
 	}
 
+	if email == "" {
+		return d.innerDisp.Dispatch(ctx, dest)
+	}
+
+	if lim := d.resolveSpeedLimiter(email); lim != nil {
+		return d.dispatchRateLimited(ctx, dest, email, sourceIP, isTCP, lim)
+	}
+
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
-		if email != "" && isTCP {
+		if isTCP {
 			d.delConn(email, sourceIP)
 		}
 		return nil, err
 	}
 
-	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
-	}
+	d.trackLink(link, email, sourceIP, isTCP, nil, ctx)
 	return link, nil
+}
+
+// dispatchRateLimited bridges Dispatch() through innerDisp.DispatchLink() using
+// native pipes so that inboundLink.Reader remains a raw *pipe.Reader (required
+// by xray's mux/XUDP close path) while both uplink and downlink are rate-limited.
+func (d *LimitDispatcher) dispatchRateLimited(
+	ctx context.Context,
+	dest net.Destination,
+	email, sourceIP string,
+	isTCP bool,
+	lim *rate.Limiter,
+) (*transport.Link, error) {
+	opt := pipe.OptionsFromContext(ctx)
+	uplinkReader, uplinkWriter := pipe.New(opt...)
+	downlinkReader, downlinkWriter := pipe.New(opt...)
+
+	d.connCount.Add(1)
+	var closed atomic.Bool
+	onClose := func() {
+		if closed.CompareAndSwap(false, true) {
+			if isTCP {
+				d.delConn(email, sourceIP)
+			}
+			d.connCount.Add(-1)
+		}
+	}
+
+	inboundLink := &transport.Link{
+		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
+		Writer: &closeTrackingWriter{
+			Writer:  uplinkWriter,
+			ctx:     ctx,
+			limiter: lim,
+			onClose: onClose,
+		},
+	}
+
+	outboundLink := &transport.Link{
+		Reader: uplinkReader,
+		Writer: &closeTrackingWriter{
+			Writer:  downlinkWriter,
+			ctx:     ctx,
+			limiter: lim,
+		},
+	}
+
+	go func() {
+		if err := d.innerDisp.DispatchLink(ctx, dest, outboundLink); err != nil {
+			common.Interrupt(uplinkReader)
+			common.Interrupt(downlinkWriter)
+		}
+		onClose()
+	}()
+
+	return inboundLink, nil
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
@@ -128,10 +204,24 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		return err
 	}
 
+	var release func()
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		lim := d.resolveSpeedLimiter(email)
+		release = d.trackLink(link, email, sourceIP, isTCP, lim, ctx)
+		if lim != nil {
+			link.Reader = &rateLimitedReader{
+				Reader:  link.Reader,
+				ctx:     ctx,
+				limiter: lim,
+			}
+		}
 	}
-	return d.innerDisp.DispatchLink(ctx, dest, link)
+
+	err = d.innerDisp.DispatchLink(ctx, dest, link)
+	if release != nil {
+		release()
+	}
+	return err
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
@@ -153,23 +243,29 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	return email, sourceIP, isTCP, nil
 }
 
-// trackLink records connection lifecycle without mutating xray-core owned
-// transport primitives. This keeps mux/XUDP compatible while still allowing
-// the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
+// trackLink wraps link.Writer for connection lifecycle tracking (and optional
+// rate limiting) without touching link.Reader, keeping mux/XUDP compatible.
+// Returns the idempotent release callback.
+func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) func() {
 	d.connCount.Add(1)
 
+	var closed atomic.Bool
 	onClose := func() {
-		if isTCP {
-			d.delConn(email, sourceIP)
+		if closed.CompareAndSwap(false, true) {
+			if isTCP {
+				d.delConn(email, sourceIP)
+			}
+			d.connCount.Add(-1)
 		}
-		d.connCount.Add(-1)
 	}
 
 	link.Writer = &closeTrackingWriter{
 		Writer:  link.Writer,
+		ctx:     ctx,
+		limiter: lim,
 		onClose: onClose,
 	}
+	return onClose
 }
 
 // ─── features.Feature (delegated) ───────────────────────────────────────────
@@ -192,12 +288,81 @@ func (d *LimitDispatcher) Close() error {
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+// SetSpeedLimitFunc wires the shared per-user rate limiter lookup callback.
+func (d *LimitDispatcher) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
+	d.mu.Lock()
+	d.speedLimitFunc = fn
+	d.mu.Unlock()
+}
+
+func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, speedLimits map[string]int) {
+	d.UpdateLimitsWithUUID(emailToUID, nil, deviceLimits, speedLimits)
+}
+
+func (d *LimitDispatcher) UpdateLimitsWithUUID(emailToUID map[string]int, emailToUUID map[string]string, deviceLimits, speedLimits map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
+	d.emailToUUID = emailToUUID
 	d.deviceLimits = deviceLimits
+	d.speedLimits = speedLimits
 	d.mu.Unlock()
 
+	// Refresh or remove cached fallback limiters when speed limits change.
+	d.fallbackLimiters.Range(func(key, value interface{}) bool {
+		email := key.(string)
+		mbps := speedLimits[email]
+		if mbps <= 0 {
+			d.fallbackLimiters.Delete(email)
+			return true
+		}
+		bytesPerSec, burst := mbpsToRate(mbps)
+		lim := value.(*rate.Limiter)
+		lim.SetLimit(rate.Limit(bytesPerSec))
+		lim.SetBurst(burst)
+		return true
+	})
+}
+
+func (d *LimitDispatcher) resolveSpeedLimiter(email string) *rate.Limiter {
+	d.mu.RLock()
+	fn := d.speedLimitFunc
+	uuid := d.emailToUUID[email]
+	mbps := d.speedLimits[email]
+	d.mu.RUnlock()
+
+	if fn != nil {
+		if uuid != "" {
+			if lim := fn(uuid); lim != nil {
+				return lim
+			}
+		}
+		if uuid != email {
+			return fn(email)
+		}
+		return nil
+	}
+
+	if mbps <= 0 {
+		return nil
+	}
+
+	bytesPerSec, burst := mbpsToRate(mbps)
+	v, loaded := d.fallbackLimiters.LoadOrStore(email, rate.NewLimiter(rate.Limit(bytesPerSec), burst))
+	lim := v.(*rate.Limiter)
+	if loaded {
+		lim.SetLimit(rate.Limit(bytesPerSec))
+		lim.SetBurst(burst)
+	}
+	return lim
+}
+
+func mbpsToRate(mbps int) (bytesPerSec, burst int) {
+	bytesPerSec = mbps * 1_000_000 / 8
+	burst = bytesPerSec
+	if burst < 64*1024 {
+		burst = 64 * 1024
+	}
+	return bytesPerSec, burst
 }
 
 func (d *LimitDispatcher) ResetConns() {
@@ -386,22 +551,97 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 	}
 }
 
+// ─── I/O wrappers ───────────────────────────────────────────────────────────
+
+func waitRateLimit(ctx context.Context, lim *rate.Limiter, n int) error {
+	if lim == nil || n <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	burst := lim.Burst()
+	if burst <= 0 {
+		return nil
+	}
+	for n > 0 {
+		chunk := n
+		if chunk > burst {
+			chunk = burst
+		}
+		if err := lim.WaitN(ctx, chunk); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
 type closeTrackingWriter struct {
 	buf.Writer
+	ctx     context.Context
+	limiter *rate.Limiter
 	onClose func()
 	closed  atomic.Bool
 }
 
+func (w *closeTrackingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.limiter != nil {
+		if n := int(mb.Len()); n > 0 {
+			if err := waitRateLimit(w.ctx, w.limiter, n); err != nil {
+				buf.ReleaseMulti(mb)
+				return err
+			}
+		}
+	}
+	return w.Writer.WriteMultiBuffer(mb)
+}
+
 func (w *closeTrackingWriter) Close() error {
-	if w.closed.CompareAndSwap(false, true) {
+	if w.onClose != nil && w.closed.CompareAndSwap(false, true) {
 		w.onClose()
 	}
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.closed.CompareAndSwap(false, true) {
+	if w.onClose != nil && w.closed.CompareAndSwap(false, true) {
 		w.onClose()
 	}
 	common.Interrupt(w.Writer)
 }
+
+type rateLimitedReader struct {
+	buf.Reader
+	ctx     context.Context
+	limiter *rate.Limiter
+}
+
+func (r *rateLimitedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.Reader.ReadMultiBuffer()
+	if n := int(mb.Len()); n > 0 && r.limiter != nil {
+		if waitErr := waitRateLimit(r.ctx, r.limiter, n); waitErr != nil {
+			buf.ReleaseMulti(mb)
+			return nil, waitErr
+		}
+	}
+	return mb, err
+}
+
+func (r *rateLimitedReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	tr, ok := r.Reader.(buf.TimeoutReader)
+	if !ok {
+		return r.ReadMultiBuffer()
+	}
+	mb, err := tr.ReadMultiBufferTimeout(d)
+	if n := int(mb.Len()); n > 0 && r.limiter != nil {
+		if waitErr := waitRateLimit(r.ctx, r.limiter, n); waitErr != nil {
+			buf.ReleaseMulti(mb)
+			return nil, waitErr
+		}
+	}
+	return mb, err
+}
+
+func (r *rateLimitedReader) Close() error { return common.Close(r.Reader) }
+func (r *rateLimitedReader) Interrupt()   { common.Interrupt(r.Reader) }

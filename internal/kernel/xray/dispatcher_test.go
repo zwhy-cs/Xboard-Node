@@ -1,12 +1,18 @@
 package xray
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/time/rate"
 )
 
 func newTestDispatcher() *LimitDispatcher {
@@ -18,6 +24,21 @@ func newTestDispatcher() *LimitDispatcher {
 type nopReader struct{}
 
 func (nopReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, nil }
+
+type mockInnerDispatcher struct {
+	dispatchLinkCalled atomic.Bool
+}
+
+func (m *mockInnerDispatcher) Type() interface{} { return nil }
+func (m *mockInnerDispatcher) Start() error      { return nil }
+func (m *mockInnerDispatcher) Close() error      { return nil }
+func (m *mockInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*transport.Link, error) {
+	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+}
+func (m *mockInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+	m.dispatchLinkCalled.Store(true)
+	return nil
+}
 
 func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	ld := newTestDispatcher()
@@ -162,10 +183,8 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	ld := newTestDispatcher()
 
 	email := userEmail(1)
-	// No device limit set for this user
 	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
 
-	// Should use fast path (sync.Map), no lock needed
 	for i := 0; i < 100; i++ {
 		ip := "10.0.0." + string(rune('0'+i%10))
 		if ld.checkDeviceLimit(email, ip, true) {
@@ -173,7 +192,6 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 		}
 	}
 
-	// Verify IPs are tracked in unlimitedIPs
 	v, ok := ld.unlimitedIPs.Load(email)
 	if !ok {
 		t.Error("unlimited user should have entry in unlimitedIPs")
@@ -185,7 +203,6 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	}
 }
 
-
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
@@ -195,7 +212,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
 	link := &transport.Link{Reader: origReader, Writer: origWriter}
 
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
 
 	if link.Reader != origReader {
 		t.Fatal("trackLink must not replace link.Reader")
@@ -214,7 +231,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)
@@ -231,5 +248,67 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+func TestLimitDispatcher_DispatchPreservesPipeReaderWhenRateLimited(t *testing.T) {
+	inner := &mockInnerDispatcher{}
+	ld := &LimitDispatcher{
+		inner:      inner,
+		innerDisp:  inner,
+		limitedIPs: make(map[string]map[string]int),
+	}
+	email := userEmail(1)
+	ld.UpdateLimitsWithUUID(
+		map[string]int{email: 1},
+		map[string]string{email: "uuid-1"},
+		nil,
+		map[string]int{email: 10},
+	)
+
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: net.TCPDestination(net.ParseAddress("1.2.3.4"), 12345),
+		User:   &protocol.MemoryUser{Email: email},
+	})
+	dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+	link, err := ld.Dispatch(ctx, dest)
+	if err != nil {
+		t.Fatalf("Dispatch() error = %v", err)
+	}
+	if _, ok := link.Reader.(*pipe.Reader); !ok {
+		t.Fatalf("Dispatch() must return raw *pipe.Reader for mux/XUDP compatibility, got %T", link.Reader)
+	}
+	if cw, ok := link.Writer.(*closeTrackingWriter); !ok || cw.limiter == nil {
+		t.Fatalf("Dispatch() must wrap Writer with rate-limited closeTrackingWriter, got %T", link.Writer)
+	}
+}
+
+func TestLimitDispatcher_ResolveSpeedLimiterCallbackAndFallback(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimitsWithUUID(
+		map[string]int{email: 1},
+		map[string]string{email: "uuid-1"},
+		nil,
+		map[string]int{email: 8},
+	)
+
+	// Without callback: fallback limiter derived from speedLimits
+	fallback := ld.resolveSpeedLimiter(email)
+	if fallback == nil {
+		t.Fatal("expected fallback limiter when speedLimitFunc is nil")
+	}
+
+	// With callback: shared limiter returned via UUID lookup
+	shared := rate.NewLimiter(rate.Limit(1024), 1024)
+	ld.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		if uuid == "uuid-1" {
+			return shared
+		}
+		return nil
+	})
+	if got := ld.resolveSpeedLimiter(email); got != shared {
+		t.Fatal("expected shared limiter from speedLimitFunc")
 	}
 }

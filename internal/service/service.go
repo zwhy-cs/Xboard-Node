@@ -19,7 +19,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -139,16 +138,7 @@ func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Serv
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	certMgr := cert.NewManager(cfg.Cert)
 
-	var k kernel.Kernel
-	switch cfg.Kernel.Type {
-	case "singbox":
-		k = singbox.New(cfg.Kernel)
-	case "xray":
-		k = xray.New(cfg.Kernel)
-	default:
-		nlog.Core().Warn("unsupported kernel type, defaulting to sing-box", "type", cfg.Kernel.Type)
-		k = singbox.New(cfg.Kernel)
-	}
+	k := xray.New(cfg.Kernel)
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
@@ -210,6 +200,10 @@ func (s *Service) Run(ctx context.Context) error {
 
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
+			if s.cert.CertRenewed() {
+				nlog.Core().Info("certificate renewed, triggering hot-reload")
+				s.applyChanges(ctx, true, false)
+			}
 
 		case <-reportTicker.C:
 			s.pushReportAsync()
@@ -547,17 +541,23 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
-		// Initialize nodeLog on first config
-		if s.nodeLog == nil {
-			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
-		}
-		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
+		// Keep nodeLog aligned whenever protocol or port changes.
+		s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		s.metricsMu.Lock()
+		prevConfig := s.lastConfig
+		userCount := len(s.lastUsers)
 		s.lastConfig = event.Config
 		s.metricsMu.Unlock()
+		prevHash := s.lastConfigHash
 		s.lastConfigHash = newConfigHash
+		s.nodeLog.Info(fmt.Sprintf("config update received via ws, %d users", userCount))
 		s.applyRemoteOverrides(ctx, event.Config)
-		s.applyChanges(ctx, true, false)
+		if !s.applyChanges(ctx, true, false) {
+			s.metricsMu.Lock()
+			s.lastConfig = prevConfig
+			s.metricsMu.Unlock()
+			s.lastConfigHash = prevHash
+		}
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -651,21 +651,29 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		configChanged = true
 	}
 
+	var (
+		prevConfig *model.NodeSpec
+		prevHash   string
+		configSet  bool
+	)
+
 	if result.config != nil {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 		} else {
 			configChanged = true
-			// Initialize or update node logger
-			if s.nodeLog == nil {
-				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
-			}
-			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
+			configSet = true
+			// Update node logger whenever protocol or port changes.
+			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			s.metricsMu.Lock()
+			prevConfig = s.lastConfig
+			userCount := len(s.lastUsers)
 			s.lastConfig = result.config
 			s.metricsMu.Unlock()
+			prevHash = s.lastConfigHash
 			s.lastConfigHash = result.configHash
+			s.nodeLog.Info(fmt.Sprintf("config update received via poll, %d users", userCount))
 			if s.applyRemoteOverrides(ctx, result.config) {
 				configChanged = true
 			}
@@ -683,7 +691,12 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if configChanged {
-		s.applyChanges(ctx, true, false)
+		if !s.applyChanges(ctx, true, false) && configSet {
+			s.metricsMu.Lock()
+			s.lastConfig = prevConfig
+			s.metricsMu.Unlock()
+			s.lastConfigHash = prevHash
+		}
 	}
 }
 
@@ -768,7 +781,31 @@ func (s *Service) ensureRunning() bool {
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
-	if !s.ensureRunning() {
+	if len(users) == 0 {
+		s.updateUserState(users)
+		if newHash != "" {
+			s.lastUserHash = newHash
+		}
+		if s.kernel.IsRunning() {
+			s.kernel.Stop()
+		}
+		s.appliedState.Users = nil
+		if s.nodeLog != nil {
+			s.nodeLog.Info("users cleared, kernel stopped")
+		}
+		return
+	}
+
+	if !s.kernel.IsRunning() {
+		prevUsers, prevHash := s.prepareUserState(users)
+		if newHash != "" {
+			s.lastUserHash = newHash
+		}
+		if s.lastConfig != nil {
+			if !s.startKernel(s.lastConfig, users) {
+				s.restoreUserState(prevUsers, prevHash)
+			}
+		}
 		return
 	}
 
@@ -905,9 +942,11 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 
 // applyChanges applies config changes to the kernel. User-only changes are
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
-func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
+// Returns true if the desired state was applied successfully (or no kernel start
+// was needed yet), and false if kernel reload/start failed.
+func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) bool {
 	if !configChanged {
-		return
+		return true
 	}
 
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
@@ -915,25 +954,23 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			s.kernel.Stop()
 			s.appliedState.Users = nil
 		}
-		return
+		return true
 	}
 
-	// If config changed, delegate to kernel.Reload. The kernel implementation
-	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
+	// If config changed, delegate to kernel.Reload.
 	if configChanged && s.kernel.IsRunning() {
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
-		} else {
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
-			if s.nodeLog != nil {
-				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
-			}
+			return s.startKernel(s.lastConfig, s.lastUsers)
 		}
-	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+		s.appliedState.Config = s.lastConfig
+		s.appliedState.Users = s.lastUsers
+		if s.nodeLog != nil {
+			s.nodeLog.Info(fmt.Sprintf("config hot-reloaded, %d users", len(s.lastUsers)))
+		}
+		return true
 	}
+	return s.startKernel(s.lastConfig, s.lastUsers)
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
@@ -1170,7 +1207,7 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
 	needsCert := false
 	switch spec.Protocol {
-	case "hysteria", "hysteria2", "tuic", "anytls":
+	case "hysteria":
 		needsCert = true
 	case "trojan":
 		if spec.TLS != 2 {

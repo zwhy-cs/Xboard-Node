@@ -224,6 +224,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
 	// Read first message — expect auth.success or error
+	_ = conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout))
 	var firstMsg wsMessage
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
@@ -261,11 +262,16 @@ func (w *WSClient) connect(ctx context.Context) error {
 	w.writeCh = writeCh
 	defer func() { w.writeCh = nil }()
 
+	// Panel sends server pings every 55s; enforce a 130s read deadline so
+	// half-open TCP connections are detected promptly instead of hanging forever.
+	const wsReadTimeout = 130 * time.Second
+
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
+			_ = conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 			var msg wsMessage
 			if err := conn.ReadJSON(&msg); err != nil {
 				select {
@@ -393,9 +399,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: users payload empty")
-			return
+		if p.Users == nil {
+			p.Users = []User{}
 		}
 		event.Users = p.Users
 		event.NodeID = p.NodeID

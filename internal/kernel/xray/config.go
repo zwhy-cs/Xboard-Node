@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -15,6 +17,32 @@ import (
 
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
+
+// fixedDNSConfig returns the enforced IPv4-only DNS configuration using
+// Google Public DNS (8.8.8.8, 8.8.4.4).
+func fixedDNSConfig() M {
+	return M{
+		"servers":       []string{"8.8.8.8", "8.8.4.4"},
+		"queryStrategy": "UseIPv4",
+	}
+}
+
+// enforceFreedomIPv4 ensures every freedom outbound uses ForceIPv4 so all
+// direct connections strictly resolve IPv4 through the fixed Xray DNS.
+func enforceFreedomIPv4(outbounds []M) {
+	for _, ob := range outbounds {
+		proto, _ := ob["protocol"].(string)
+		if !strings.EqualFold(strings.TrimSpace(proto), "freedom") {
+			continue
+		}
+		settings, ok := ob["settings"].(M)
+		if !ok || settings == nil {
+			settings = M{}
+			ob["settings"] = settings
+		}
+		settings["domainStrategy"] = "ForceIPv4"
+	}
+}
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	var outbounds []M
@@ -35,14 +63,28 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		outbounds = append(outbounds, M(co))
 	}
 
-	// Add default outbounds only if not already defined (Issue #1: Panel priority)
+	// Add default outbounds only if not already defined (Panel priority)
 	if !tags["direct"] {
-		outbounds = append([]M{{"protocol": "freedom", "tag": "direct"}}, outbounds...)
+		outbounds = append([]M{{
+			"protocol": "freedom",
+			"tag":      "direct",
+			"settings": M{
+				"domainStrategy": "ForceIPv4",
+			},
+		}}, outbounds...)
 	}
 	if !tags["block"] {
-		// block is often added after direct but before others for safety
 		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
 	}
+
+	routingCfg := buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+
+	// Auto-add default "dns-out" outbound if any panel route targets it and it wasn't defined.
+	if !tags["dns-out"] && routingUsesOutbound(routingCfg, "dns-out") {
+		outbounds = append(outbounds, M{"protocol": "dns", "tag": "dns-out"})
+	}
+
+	enforceFreedomIPv4(outbounds)
 
 	cfg := M{
 		"log": M{
@@ -50,6 +92,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 			"error":    "",
 			"access":   "",
 		},
+		"dns":   fixedDNSConfig(),
 		"stats": M{},
 		"policy": M{
 			"levels": M{
@@ -66,6 +109,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 			},
 		},
 		"outbounds": outbounds,
+		"routing":   routingCfg,
 	}
 
 	inbound := buildInbound(nc, users, tc)
@@ -77,11 +121,27 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http")
 	}
 
-	// Merge panel routes and static config routes
-	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
-
 	mergeCustomXray(cfg, kcfg)
+
+	// Re-enforce fixed DNS and IPv4-only freedom strategy after any custom merge.
+	cfg["dns"] = fixedDNSConfig()
+	if obs, ok := cfg["outbounds"].([]M); ok {
+		enforceFreedomIPv4(obs)
+	}
 	return cfg
+}
+
+func routingUsesOutbound(routingCfg M, tag string) bool {
+	rules, ok := routingCfg["rules"].([]M)
+	if !ok {
+		return false
+	}
+	for _, r := range rules {
+		if ot, _ := r["outboundTag"].(string); strings.EqualFold(ot, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)
@@ -113,8 +173,8 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 //   - dns: custom replaces auto-generated
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
-//   - policy, api: custom deep-merges
-//   - inbounds: NOT merged (panel-managed, authoritative)
+//   - other top-level keys (api, transport, etc.): custom overrides
+//   - inbounds, log, stats, policy: protected (panel-managed, authoritative)
 func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
 	if err != nil {
@@ -125,9 +185,9 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		return
 	}
 
-	// dns — custom replaces (same as V2bX DnsConfigPath)
-	if v, ok := custom["dns"]; ok {
-		cfg["dns"] = v
+	// dns is enforced globally (IPv4-only, 8.8.8.8 / 8.8.4.4); ignore overrides.
+	if _, ok := custom["dns"]; ok {
+		nlog.Core().Warn("custom xray config dns block ignored: DNS is fixed to IPv4-only (8.8.8.8, 8.8.4.4)")
 	}
 
 	// outbounds — append custom entries
@@ -144,8 +204,7 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		}
 	}
 
-	// other top-level keys (policy, api, transport, etc.) — custom overrides,
-	// but we protect auto-generated inbounds, stats, log, routing, outbounds
+	// other top-level keys — custom overrides, protecting panel-managed sections
 	protected := map[string]bool{
 		"inbounds": true, "outbounds": true, "routing": true,
 		"dns": true, "log": true, "stats": true, "policy": true,
@@ -180,18 +239,18 @@ func mergeCustomXrayRouting(cfg M, customRouting map[string]any) {
 	}
 }
 
-func xrayLogLevel(singboxLevel string) string {
-	switch singboxLevel {
+func xrayLogLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "trace", "debug":
 		return "debug"
 	case "info":
 		return "info"
-	case "warn":
+	case "warn", "warning":
 		return "warning"
-	case "error":
+	case "error", "fatal", "panic":
 		return "error"
-	case "fatal", "panic":
-		return "error"
+	case "none":
+		return "none"
 	default:
 		return "warning"
 	}
@@ -207,6 +266,11 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		"listen":   listenAddr,
 		"port":     nc.ServerPort,
 		"protocol": nc.Protocol,
+		"sniffing": M{
+			"enabled":      true,
+			"destOverride": []string{"http", "tls", "quic"},
+			"routeOnly":    true,
+		},
 		"streamSettings": M{
 			"sockopt": M{
 				"reusePort": true,
@@ -224,7 +288,7 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 	case "shadowsocks":
 		return buildShadowsocks(base, nc, users)
 	case "socks":
-		return buildSocks(base, users)
+		return buildSocks(base, nc, users, tc)
 	case "http":
 		return buildHTTP(base, nc, users, tc)
 	case "hysteria":
@@ -251,7 +315,7 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	}
 	base["settings"] = M{"clients": clients}
 
-	applyStreamSettings(base, nc, tc)
+	applyStreamSettings(base, nc, tc, false)
 	return base
 }
 
@@ -276,7 +340,7 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 		"decryption": decryption,
 	}
 
-	applyStreamSettings(base, nc, tc)
+	applyStreamSettings(base, nc, tc, false)
 	return base
 }
 
@@ -291,17 +355,10 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	}
 	base["settings"] = M{"clients": clients}
 
-	applyStreamSettings(base, nc, tc)
-
-	// Trojan requires TLS or Reality to be enabled.
-	// If the panel didn't explicitly set TLS=1 or TLS=2, but we have certs,
-	// we should enable a default TLS config to ensure the inbound can start.
-	ss, _ := base["streamSettings"].(M)
-	if security, ok := ss["security"].(string); !ok || (security != "tls" && security != "reality") {
-		nc.TLS = 1 // Force internal state to trigger TLS build in applyStreamSettings
-		applyStreamSettings(base, nc, tc)
-	}
-
+	// Trojan requires TLS or Reality. If the panel omitted tls=1/2, force TLS
+	// without mutating the caller's NodeSpec.
+	forceTLS := nc.TLS != 1 && nc.TLS != 2
+	applyStreamSettings(base, nc, tc, forceTLS)
 	return base
 }
 
@@ -316,23 +373,37 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
-func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
-	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
+// ss2022UserKey derives the fixed-length base64 user key matching Xboard's
+// Helper::uuidToBase64($uuid, $size). Used by both initial config generation
+// and hitless UserManager additions.
+func ss2022UserKey(cipher, userUUID string) (string, bool) {
+	cfg, ok := ss2022Methods[cipher]
+	if !ok {
+		return "", false
+	}
+	rawBuf := make([]byte, cfg.size)
+	copy(rawBuf, userUUID)
+	return base64.StdEncoding.EncodeToString(rawBuf), true
+}
 
+func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+	if nc.Plugin != "" {
+		nlog.Core().Warn("xray: shadowsocks inbound does not support external plugin, ignoring", "plugin", nc.Plugin)
+	}
+
+	_, isSS2022 := ss2022Methods[nc.Cipher]
 	clients := make([]M, 0, len(users))
 
 	if isSS2022 {
+		if nc.Cipher == "2022-blake3-chacha20-poly1305" {
+			nlog.Core().Warn("xray: 2022-blake3-chacha20-poly1305 does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm")
+		}
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
-		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
-		rawBuf := make([]byte, ss2022.size)
 		for i := range users {
 			u := &users[i]
-			for j := range rawBuf {
-				rawBuf[j] = 0
-			}
-			copy(rawBuf, u.UUID)
+			key, _ := ss2022UserKey(nc.Cipher, u.UUID)
 			clients = append(clients, M{
-				"password": base64.StdEncoding.EncodeToString(rawBuf),
+				"password": key,
 				"email":    userEmail(u.ID),
 			})
 		}
@@ -359,23 +430,33 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 			"network": "tcp,udp",
 		}
 	}
+
+	if nc.GetProxyProtocol() {
+		ss := preserveSockopt(base)
+		sockopt := ss["sockopt"].(M)
+		sockopt["acceptProxyProtocol"] = true
+		base["streamSettings"] = ss
+	}
 	return base
 }
 
-func buildSocks(base M, users []model.UserSpec) M {
+func buildSocks(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["protocol"] = "socks"
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
 		accounts = append(accounts, M{
-			"user":  u.UUID,
-			"pass":  u.UUID,
-			"email": userEmail(u.ID),
+			"user": u.UUID,
+			"pass": u.UUID,
 		})
 	}
 	base["settings"] = M{
 		"auth":     "password",
 		"accounts": accounts,
 		"udp":      true,
+	}
+
+	if nc.TLS == 1 || nc.GetProxyProtocol() {
+		applyStreamSettings(base, nc, tc, false)
 	}
 	return base
 }
@@ -385,22 +466,21 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
 		accounts = append(accounts, M{
-			"user":  u.UUID,
-			"pass":  u.UUID,
-			"email": userEmail(u.ID),
+			"user": u.UUID,
+			"pass": u.UUID,
 		})
 	}
 	base["settings"] = M{
 		"accounts": accounts,
 	}
 
-	if nc.TLS == 1 {
-		applyStreamSettings(base, nc, tc)
+	if nc.TLS == 1 || nc.GetProxyProtocol() {
+		applyStreamSettings(base, nc, tc, false)
 	}
 	return base
 }
 
-// buildHysteria creates a Hysteria v2 inbound for xray-core.
+// buildHysteria creates a Hysteria v2 inbound for upstream xray-core.
 func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Version != 2 {
 		nlog.Core().Warn("xray: only supports hysteria v2, skipping v1 inbound")
@@ -414,14 +494,30 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"email": userEmail(u.ID),
 		})
 	}
-	base["settings"] = M{"clients": clients}
+	base["settings"] = M{
+		"version": nc.Version,
+		"clients": clients,
+	}
 
-	ss := M{
-		"network": "hysteria",
-		"hysteriaSettings": M{
-			"version":        nc.Version,
-			"udpIdleTimeout": 60,
-		},
+	ss := preserveSockopt(base)
+	ss["network"] = "hysteria"
+	ss["hysteriaSettings"] = M{
+		"version":        nc.Version,
+		"udpIdleTimeout": 60,
+	}
+
+	finalMask := M{}
+	if strings.EqualFold(strings.TrimSpace(nc.Obfs), "salamander") && nc.ObfsPassword != "" {
+		finalMask["udp"] = []M{
+			{
+				"type": "salamander",
+				"settings": M{
+					"password": nc.ObfsPassword,
+				},
+			},
+		}
+	} else if nc.Obfs != "" && !strings.EqualFold(strings.TrimSpace(nc.Obfs), "salamander") {
+		nlog.Core().Warn("xray: unsupported hysteria obfs type, ignoring", "obfs", nc.Obfs)
 	}
 
 	if nc.UpMbps > 0 || nc.DownMbps > 0 {
@@ -432,48 +528,62 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 		if nc.DownMbps > 0 {
 			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
 		}
-		ss["finalMask"] = M{
-			"quicParams": quicParams,
-		}
+		finalMask["quicParams"] = quicParams
+	}
+
+	if len(finalMask) > 0 {
+		ss["finalmask"] = finalMask
 	}
 
 	if tc.HasCert() {
 		ss["security"] = "tls"
-		tlsCert := M{
-			"certificate": []string{string(tc.CertPEM)},
-			"key":         []string{string(tc.KeyPEM)},
-		}
-		ss["tlsSettings"] = M{
-			"certificates": []M{tlsCert},
-			"alpn":         []string{"h3"},
-		}
+		ss["tlsSettings"] = buildTLSSettings(nc, tc, []string{"h3"})
 	} else {
 		nlog.Core().Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
 	}
 
 	if nc.GetProxyProtocol() {
-		ss["sockopt"] = M{"acceptProxyProtocol": true}
+		sockopt := ss["sockopt"].(M)
+		sockopt["acceptProxyProtocol"] = true
 	}
 
 	base["streamSettings"] = ss
 	return base
 }
 
-func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
+// preserveSockopt extracts existing streamSettings.sockopt (such as reusePort)
+// into a fresh streamSettings map so transport builders never drop it.
+func preserveSockopt(base M) M {
 	ss := M{}
+	sockopt := M{"reusePort": true}
+	if existingSS, ok := base["streamSettings"].(M); ok {
+		if existingSockopt, ok := existingSS["sockopt"].(M); ok {
+			sockopt = M{}
+			for k, v := range existingSockopt {
+				sockopt[k] = v
+			}
+		}
+	}
+	ss["sockopt"] = sockopt
+	return ss
+}
+
+func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert, forceTLS bool) {
+	ss := preserveSockopt(base)
 
 	// Network / transport
-	network := nc.Network
-	if network == "" {
+	network := strings.ToLower(strings.TrimSpace(nc.Network))
+	if network == "" || network == "raw" {
 		network = "tcp"
 	}
 	ss["network"] = network
 
 	switch network {
-	case "ws":
+	case "ws", "websocket":
+		ss["network"] = "ws"
 		wsSettings := M{}
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok {
+			if v, ok := nc.NetworkSettings["path"]; ok && v != "" {
 				wsSettings["path"] = v
 			}
 			headers := M{}
@@ -485,7 +595,10 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 				}
 			}
 			if v, ok := nc.NetworkSettings["host"]; ok {
-				headers["Host"] = v
+				if hostStr, ok := v.(string); ok && hostStr != "" {
+					wsSettings["host"] = hostStr
+					headers["Host"] = hostStr
+				}
 			}
 			if len(headers) > 0 {
 				wsSettings["headers"] = headers
@@ -496,10 +609,22 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	case "grpc":
 		grpcSettings := M{}
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["serviceName"]; ok {
+			if v, ok := nc.NetworkSettings["serviceName"]; ok && v != "" {
 				grpcSettings["serviceName"] = v
-			} else if v, ok := nc.NetworkSettings["service_name"]; ok {
+			} else if v, ok := nc.NetworkSettings["service_name"]; ok && v != "" {
 				grpcSettings["serviceName"] = v
+			}
+			if v, ok := nc.NetworkSettings["authority"]; ok && v != "" {
+				grpcSettings["authority"] = v
+			}
+			if v, ok := nc.NetworkSettings["multiMode"]; ok {
+				grpcSettings["multiMode"] = v
+			}
+			if v, ok := nc.NetworkSettings["idle_timeout"]; ok {
+				grpcSettings["idle_timeout"] = v
+			}
+			if v, ok := nc.NetworkSettings["health_check_timeout"]; ok {
+				grpcSettings["health_check_timeout"] = v
 			}
 		}
 		ss["grpcSettings"] = grpcSettings
@@ -507,39 +632,31 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	case "httpupgrade":
 		huSettings := M{}
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok {
+			if v, ok := nc.NetworkSettings["path"]; ok && v != "" {
 				huSettings["path"] = v
 			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
+			if v, ok := nc.NetworkSettings["host"]; ok && v != "" {
 				huSettings["host"] = v
+			}
+			if v, ok := nc.NetworkSettings["headers"]; ok {
+				if headersMap, ok := v.(map[string]interface{}); ok && len(headersMap) > 0 {
+					huSettings["headers"] = headersMap
+				}
 			}
 		}
 		ss["httpupgradeSettings"] = huSettings
-
-	case "h2", "http":
-		ss["network"] = "h2"
-		h2Settings := M{}
-		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok {
-				h2Settings["path"] = v
-			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
-				h2Settings["host"] = []interface{}{v}
-			}
-		}
-		ss["httpSettings"] = h2Settings
 
 	case "xhttp", "splithttp":
 		ss["network"] = "xhttp"
 		xhttpSettings := M{}
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok {
+			if v, ok := nc.NetworkSettings["path"]; ok && v != "" {
 				xhttpSettings["path"] = v
 			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
+			if v, ok := nc.NetworkSettings["host"]; ok && v != "" {
 				xhttpSettings["host"] = v
 			}
-			if v, ok := nc.NetworkSettings["mode"]; ok {
+			if v, ok := nc.NetworkSettings["mode"]; ok && v != "" {
 				xhttpSettings["mode"] = v
 			}
 			if v, ok := nc.NetworkSettings["extra"]; ok {
@@ -547,65 +664,103 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 				// xray rejects [] for fields that expect objects (e.g. sockopt, tlsSettings).
 				// Recursively strip empty arrays from the extra map before passing to xray.
 				if m, ok := v.(map[string]interface{}); ok && len(m) > 0 {
-					sanitizeEmptyArrays(m)
-					xhttpSettings["extra"] = m
+					cloned := deepCloneMap(m)
+					sanitizeEmptyArrays(cloned)
+					if len(cloned) > 0 {
+						xhttpSettings["extra"] = cloned
+					}
 				}
 			}
 		}
 		ss["xhttpSettings"] = xhttpSettings
 
+	case "kcp", "mkcp":
+		ss["network"] = "kcp"
+		kcpSettings := M{}
+		if nc.NetworkSettings != nil {
+			for _, key := range []string{"mtu", "tti", "uplinkCapacity", "downlinkCapacity", "congestion", "readBufferSize", "writeBufferSize"} {
+				if v, ok := nc.NetworkSettings[key]; ok {
+					kcpSettings[key] = v
+				}
+			}
+		}
+		ss["kcpSettings"] = kcpSettings
+
+	case "h2", "h3", "http", "quic":
+		nlog.Core().Warn("xray: transport removed in upstream xray-core; migrate node to xhttp/ws/grpc/httpupgrade", "network", network)
+
 	case "tcp":
-		// default, no extra settings
+		if nc.NetworkSettings != nil {
+			if hdr, ok := nc.NetworkSettings["header"]; ok {
+				if hdrMap, ok := hdr.(map[string]interface{}); ok && len(hdrMap) > 0 {
+					cloned := deepCloneMap(hdrMap)
+					sanitizeEmptyArrays(cloned)
+					if len(cloned) > 0 {
+						ss["tcpSettings"] = M{"header": cloned}
+					}
+				}
+			}
+		}
 	}
 
-	// TLS
-	if nc.TLS == 1 {
-		tlsSettings := M{}
-		serverName := nc.ServerName
-		if serverName == "" && nc.Host != "" {
-			serverName = nc.Host
-		}
-		if serverName != "" {
-			tlsSettings["serverName"] = serverName
-		}
-		if nc.TLSSettings != nil {
-			if sn, ok := nc.TLSSettings["server_name"]; ok && sn != "" {
-				tlsSettings["serverName"] = sn
-			}
-			// ECH server-side: extract key from tls_settings.ech
-			if echKeys := extractECHServerKeys(nc.TLSSettings); echKeys != "" {
-				tlsSettings["echServerKeys"] = echKeys
-			}
-		}
-		if tc.HasCert() {
-			tlsCert := M{
-				"certificate": []string{string(tc.CertPEM)},
-				"key":         []string{string(tc.KeyPEM)},
-			}
-			tlsSettings["certificates"] = []M{tlsCert}
-		} else {
-			// Fallback placeholder for auto-TLS environments.
-			// Xray allows empty certificates array in more cases than sing-box,
-			// but providing a placeholder helps documentation.
-		}
+	// TLS / Reality
+	tlsMode := nc.TLS
+	if forceTLS && tlsMode != 1 && tlsMode != 2 {
+		tlsMode = 1
+	}
+	if tlsMode == 1 {
 		ss["security"] = "tls"
-		ss["tlsSettings"] = tlsSettings
-	} else if nc.TLS == 2 {
+		ss["tlsSettings"] = buildTLSSettings(nc, tc, nil)
+	} else if tlsMode == 2 {
 		ss["security"] = "reality"
 		ss["realitySettings"] = buildRealitySettings(nc)
 	}
 
 	// Proxy Protocol
 	if nc.GetProxyProtocol() {
-		sockopt, ok := base["streamSettings"].(M)["sockopt"].(M)
-		if !ok {
-			sockopt = M{}
-		}
+		sockopt := ss["sockopt"].(M)
 		sockopt["acceptProxyProtocol"] = true
-		ss["sockopt"] = sockopt
 	}
 
 	base["streamSettings"] = ss
+}
+
+func buildTLSSettings(nc *model.NodeSpec, tc kernel.TLSCert, defaultALPN []string) M {
+	tlsSettings := M{}
+	serverName := nc.ServerName
+	if serverName == "" && nc.Host != "" {
+		serverName = nc.Host
+	}
+	if serverName != "" {
+		tlsSettings["serverName"] = serverName
+	}
+
+	alpnSet := false
+	if nc.TLSSettings != nil {
+		if sn, ok := nc.TLSSettings["server_name"]; ok {
+			if snStr := strings.TrimSpace(fmt.Sprintf("%v", sn)); snStr != "" && sn != nil {
+				tlsSettings["serverName"] = snStr
+			}
+		}
+		if alpn := parseStringSlice(nc.TLSSettings["alpn"]); len(alpn) > 0 {
+			tlsSettings["alpn"] = alpn
+			alpnSet = true
+		}
+		if echKeys := extractECHServerKeys(nc.TLSSettings); echKeys != "" {
+			tlsSettings["echServerKeys"] = echKeys
+		}
+	}
+	if !alpnSet && len(defaultALPN) > 0 {
+		tlsSettings["alpn"] = defaultALPN
+	}
+	if tc.HasCert() {
+		tlsCert := M{
+			"certificate": []string{string(tc.CertPEM)},
+			"key":         []string{string(tc.KeyPEM)},
+		}
+		tlsSettings["certificates"] = []M{tlsCert}
+	}
+	return tlsSettings
 }
 
 func buildRealitySettings(nc *model.NodeSpec) M {
@@ -615,40 +770,163 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		return reality
 	}
 
-	if pk, ok := nc.TLSSettings["private_key"]; ok {
-		reality["privateKey"] = pk
+	if pk, ok := nc.TLSSettings["private_key"]; ok && pk != nil {
+		if pkStr := strings.TrimSpace(fmt.Sprintf("%v", pk)); pkStr != "" {
+			reality["privateKey"] = pkStr
+		}
 	}
-	if sid, ok := nc.TLSSettings["short_id"]; ok {
+
+	// Short IDs: support string, comma-separated string, []string, []any.
+	// Empty string "" is a valid shortId in Xray (allows clients without shortId).
+	if sid, ok := nc.TLSSettings["short_id"]; ok && sid != nil {
 		switch v := sid.(type) {
 		case string:
-			reality["shortIds"] = []string{v}
+			if strings.Contains(v, ",") {
+				parts := strings.Split(v, ",")
+				ids := make([]string, 0, len(parts))
+				for _, p := range parts {
+					ids = append(ids, strings.TrimSpace(p))
+				}
+				reality["shortIds"] = ids
+			} else {
+				reality["shortIds"] = []string{strings.TrimSpace(v)}
+			}
+		case []string:
+			reality["shortIds"] = copyStrings(v)
 		case []interface{}:
 			ids := make([]string, 0, len(v))
 			for _, item := range v {
-				ids = append(ids, fmt.Sprintf("%v", item))
+				ids = append(ids, strings.TrimSpace(fmt.Sprintf("%v", item)))
 			}
 			reality["shortIds"] = ids
 		}
 	}
-
-	if dest, ok := nc.TLSSettings["dest"]; ok {
-		destStr := fmt.Sprintf("%v", dest)
-		reality["dest"] = destStr
+	if _, ok := reality["shortIds"]; !ok {
+		reality["shortIds"] = []string{""}
 	}
-	if sn, ok := nc.TLSSettings["server_name"]; ok {
-		reality["serverNames"] = []string{fmt.Sprintf("%v", sn)}
-		if _, exists := reality["dest"]; !exists {
-			reality["dest"] = fmt.Sprintf("%v:443", sn)
+
+	serverPort := parsePortString(nc.TLSSettings["server_port"])
+	if serverPort == "" {
+		serverPort = "443"
+	}
+
+	var serverNames []string
+	if sn, ok := nc.TLSSettings["server_names"]; ok && sn != nil {
+		serverNames = parseStringSlice(sn)
+	}
+	if len(serverNames) == 0 {
+		if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil {
+			serverNames = parseStringSlice(sn)
+		}
+	}
+	if len(serverNames) > 0 {
+		reality["serverNames"] = serverNames
+	}
+
+	// Target / Dest: prefer explicit target or dest; otherwise combine server_name + server_port.
+	dest := ""
+	if rawTarget, ok := nc.TLSSettings["target"]; ok && rawTarget != nil {
+		dest = strings.TrimSpace(fmt.Sprintf("%v", rawTarget))
+	}
+	if dest == "" {
+		if rawDest, ok := nc.TLSSettings["dest"]; ok && rawDest != nil {
+			dest = strings.TrimSpace(fmt.Sprintf("%v", rawDest))
+		}
+	}
+	if dest == "" && len(serverNames) > 0 {
+		dest = serverNames[0]
+	}
+	if dest != "" {
+		if _, _, err := net.SplitHostPort(dest); err != nil {
+			dest = net.JoinHostPort(dest, serverPort)
+		}
+		reality["dest"] = dest
+	}
+
+	if xverRaw, ok := nc.TLSSettings["xver"]; ok && xverRaw != nil {
+		if xver, err := strconv.Atoi(strings.TrimSpace(fmt.Sprintf("%v", xverRaw))); err == nil && xver > 0 {
+			reality["xver"] = xver
 		}
 	}
 
 	return reality
 }
 
+func parsePortString(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case int:
+		if val > 0 {
+			return strconv.Itoa(val)
+		}
+	case int64:
+		if val > 0 {
+			return strconv.FormatInt(val, 10)
+		}
+	case float64:
+		if int(val) > 0 {
+			return strconv.Itoa(int(val))
+		}
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if p, err := strconv.Atoi(trimmed); err == nil && p > 0 {
+			return strconv.Itoa(p)
+		}
+	}
+	return ""
+}
+
+func parseStringSlice(v any) []string {
+	if v == nil {
+		return nil
+	}
+	switch val := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.Contains(trimmed, ",") {
+			parts := strings.Split(trimmed, ",")
+			out := make([]string, 0, len(parts))
+			for _, p := range parts {
+				if s := strings.TrimSpace(p); s != "" {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+		return []string{trimmed}
+	case []string:
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			if item == nil {
+				continue
+			}
+			if s := strings.TrimSpace(fmt.Sprintf("%v", item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any) M {
 	var xrayRules []M
 
-	// Structured custom routes now take the highest priority for panel-managed overrides.
+	// Structured custom routes take the highest priority for panel-managed overrides.
 	for _, rule := range customRouteRules {
 		if rule.Disabled {
 			continue
@@ -656,11 +934,12 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 		xrayRules = append(xrayRules, compileCustomRouteRule(rule)...)
 	}
 
-	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
+	// Raw custom routes remain the escape hatch, below structured rules.
 	for _, cr := range customRules {
 		xrayRules = append(xrayRules, M(cr))
 	}
 
+	// Default private/loopback CIDR blocklist to prevent SSRF.
 	xrayRules = append(xrayRules, M{
 		"type": "field",
 		"ip": []string{
@@ -689,40 +968,85 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 	}
 }
 
+// compilePanelRouteRule compiles an Xboard ServerRoute rule.
+// Panel route `match` entries have OR semantics across mixed domains and IPs,
+// so domain and IP matchers are emitted as separate Xray field rules.
 func compilePanelRouteRule(rule model.RouteRule) []M {
 	if len(rule.Match) == 0 {
 		return nil
 	}
-	match := model.RouteMatch{}
+
+	var domains []string
+	var ips []string
 	for _, item := range rule.Match {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
 		}
-		if strings.HasPrefix(item, "geoip:") || strings.Contains(item, "/") {
-			match.IPCIDRs = append(match.IPCIDRs, item)
+		if strings.HasPrefix(item, "geoip:") || strings.Contains(item, "/") || net.ParseIP(item) != nil {
+			ips = append(ips, item)
 			continue
 		}
-		if strings.HasPrefix(item, "geosite:") {
-			match.Domains = append(match.Domains, item)
+		if hasXrayDomainPrefix(item) {
+			domains = append(domains, item)
 			continue
 		}
-		match.DomainSuffixes = append(match.DomainSuffixes, strings.TrimPrefix(item, "*."))
+		domains = append(domains, "domain:"+strings.TrimPrefix(item, "*."))
 	}
-	action := model.RouteAction{Type: "block"}
-	switch rule.Action {
+
+	outbound := "block"
+	switch strings.ToLower(strings.TrimSpace(rule.Action)) {
 	case "direct":
-		action.Type = "direct"
+		outbound = "direct"
 	case "proxy":
-		action.Type = "route"
-		action.Target = rule.ActionValue
+		if target := strings.TrimSpace(rule.ActionValue); target != "" {
+			outbound = target
+		}
+	case "dns":
+		if target := strings.TrimSpace(rule.ActionValue); target != "" {
+			outbound = target
+		} else {
+			outbound = "dns-out"
+		}
 	}
-	return compileCustomRouteRule(model.CustomRouteRule{Match: match, Action: action})
+
+	var compiled []M
+	if len(domains) > 0 {
+		compiled = append(compiled, M{
+			"type":        "field",
+			"domain":      domains,
+			"outboundTag": outbound,
+		})
+	}
+	if len(ips) > 0 {
+		compiled = append(compiled, M{
+			"type":        "field",
+			"ip":          ips,
+			"outboundTag": outbound,
+		})
+	}
+	return compiled
 }
 
+func hasXrayDomainPrefix(s string) bool {
+	for _, prefix := range []string{"geosite:", "domain:", "full:", "regexp:", "keyword:"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// compileCustomRouteRule compiles a structured CustomRouteRule into a single
+// Xray field rule so that multiple match conditions (e.g. ip_cidrs + ports)
+// combine with AND semantics as expected.
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	outbound := xrayOutboundForAction(rule.Action)
-	var compiled []M
+	entry := M{
+		"type":        "field",
+		"outboundTag": outbound,
+	}
+	matched := false
 
 	if len(rule.Match.Domains) > 0 || len(rule.Match.DomainSuffixes) > 0 {
 		domains := make([]string, 0, len(rule.Match.Domains)+len(rule.Match.DomainSuffixes))
@@ -738,52 +1062,55 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 			if value == "" {
 				continue
 			}
-			domains = append(domains, "domain:"+value)
+			if hasXrayDomainPrefix(value) {
+				domains = append(domains, value)
+			} else {
+				domains = append(domains, "domain:"+strings.TrimPrefix(value, "*."))
+			}
 		}
 		if len(domains) > 0 {
-			compiled = append(compiled, M{
-				"type":        "field",
-				"domain":      domains,
-				"outboundTag": outbound,
-			})
+			entry["domain"] = domains
+			matched = true
 		}
 	}
 	if len(rule.Match.IPCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"ip":          copyStrings(rule.Match.IPCIDRs),
-			"outboundTag": outbound,
-		})
+		entry["ip"] = copyStrings(rule.Match.IPCIDRs)
+		matched = true
 	}
 	if len(rule.Match.Ports) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"port":        strings.Join(rule.Match.Ports, ","),
-			"outboundTag": outbound,
-		})
+		entry["port"] = normalizeXrayPorts(rule.Match.Ports)
+		matched = true
 	}
 	if len(rule.Match.Networks) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"network":     strings.Join(rule.Match.Networks, ","),
-			"outboundTag": outbound,
-		})
+		entry["network"] = strings.Join(rule.Match.Networks, ",")
+		matched = true
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"source":      copyStrings(rule.Match.SourceCIDRs),
-			"outboundTag": outbound,
-		})
+		entry["source"] = copyStrings(rule.Match.SourceCIDRs)
+		matched = true
 	}
 	if len(rule.Match.SourcePorts) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"sourcePort":  strings.Join(rule.Match.SourcePorts, ","),
-			"outboundTag": outbound,
-		})
+		entry["sourcePort"] = normalizeXrayPorts(rule.Match.SourcePorts)
+		matched = true
 	}
-	return compiled
+	if !matched {
+		return nil
+	}
+	return []M{entry}
+}
+
+// normalizeXrayPorts converts port specs (allowing ":" or "-" range delimiters)
+// to Xray's comma-separated "port,start-end" syntax.
+func normalizeXrayPorts(ports []string) string {
+	normalized := make([]string, 0, len(ports))
+	for _, p := range ports {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		normalized = append(normalized, strings.ReplaceAll(p, ":", "-"))
+	}
+	return strings.Join(normalized, ",")
 }
 
 func xrayOutboundForAction(action model.RouteAction) string {
@@ -807,6 +1134,18 @@ func copyStrings(src []string) []string {
 	out := make([]string, len(src))
 	copy(out, src)
 	return out
+}
+
+func deepCloneMap(src map[string]interface{}) map[string]interface{} {
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		if sub, ok := v.(map[string]interface{}); ok {
+			dst[k] = deepCloneMap(sub)
+		} else {
+			dst[k] = v
+		}
+	}
+	return dst
 }
 
 // sanitizeEmptyArrays recursively removes empty slices from a map.

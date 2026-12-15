@@ -11,7 +11,6 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
@@ -44,6 +43,7 @@ type Orchestrator struct {
 	statuses  map[int]chan<- controlplane.StatusChange
 
 	// Shared WS client (nil when WS is disabled).
+	wsMu     sync.RWMutex
 	ws       *panel.WSClient
 	wsCancel context.CancelFunc
 
@@ -94,8 +94,14 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	discoveryTicker := time.NewTicker(o.pullInterval)
 	statusTicker := time.NewTicker(o.pushInterval)
+	wsDiscoveryInterval := time.Duration(o.cfg.WS.DiscoveryInterval) * time.Second
+	if wsDiscoveryInterval < 30*time.Second {
+		wsDiscoveryInterval = 60 * time.Second
+	}
+	wsDiscoveryTicker := time.NewTicker(wsDiscoveryInterval)
 	defer discoveryTicker.Stop()
 	defer statusTicker.Stop()
+	defer wsDiscoveryTicker.Stop()
 
 	for {
 		select {
@@ -108,6 +114,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 		case <-statusTicker.C:
 			o.reportMachineStatus()
+
+		case <-wsDiscoveryTicker.C:
+			if o.getWS() == nil {
+				if o.tryStartWS(ctx) {
+					o.rediscover(ctx)
+				}
+			}
 		}
 	}
 }
@@ -135,25 +148,11 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	perNodeClient := o.client.ForNode(mn.ID)
 
-	// Pre-fetch node config to detect transport-based kernel requirements.
-	// If the transport (e.g. xhttp) is incompatible with the configured kernel
-	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfig(); err == nil && cfgSnapshot != nil {
-		if resolved := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type); resolved != nodeCfg.Kernel.Type {
-			nlog.Core().Info(fmt.Sprintf("machine: auto-switching kernel for node %d (%s→%s, transport=%s)",
-				mn.ID, nodeCfg.Kernel.Type, resolved, cfgSnapshot.Network))
-			nodeCfg.Kernel.Type = resolved
-		}
-	}
-	// Reset cached ETag so the subsequent GetConfig in Initial() gets a full response.
-	perNodeClient.ResetConfigETag()
-
-	var push controlplane.PushClient
-	if o.ws != nil {
-		push = &machineNodePush{
-			nodeID: mn.ID,
-			ws:     o.ws,
-		}
+	// Always wire machineNodePush so that if WS connects later via discovery,
+	// already-running nodes immediately receive real-time WS events via mailbox.
+	push := &machineNodePush{
+		nodeID: mn.ID,
+		getWS:  o.getWS,
 	}
 
 	// The registerFn is called by MachinePanelControlPlane.Initial() to expose
@@ -215,8 +214,13 @@ func (o *Orchestrator) stopAll() {
 		<-h.done
 	}
 
-	if o.wsCancel != nil {
-		o.wsCancel()
+	o.wsMu.Lock()
+	wsCancel := o.wsCancel
+	o.wsCancel = nil
+	o.ws = nil
+	o.wsMu.Unlock()
+	if wsCancel != nil {
+		wsCancel()
 	}
 }
 
@@ -228,9 +232,12 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
 	}
+	o.reconcileNodes(ctx, nodesResp.Nodes)
+}
 
-	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
-	for _, n := range nodesResp.Nodes {
+func (o *Orchestrator) reconcileNodes(ctx context.Context, nodes []panel.MachineNode) {
+	wanted := make(map[int]panel.MachineNode, len(nodes))
+	for _, n := range nodes {
 		wanted[n.ID] = n
 	}
 
@@ -247,7 +254,7 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 		o.stopNode(id)
 	}
 
-	for _, n := range nodesResp.Nodes {
+	for _, n := range nodes {
 		o.startNode(ctx, n) // no-op if already running
 	}
 }
@@ -269,15 +276,21 @@ func (o *Orchestrator) reportMachineStatus() {
 
 // ─── WS mux ─────────────────────────────────────────────────────────────
 
-func (o *Orchestrator) tryStartWS(ctx context.Context) {
+func (o *Orchestrator) getWS() *panel.WSClient {
+	o.wsMu.RLock()
+	defer o.wsMu.RUnlock()
+	return o.ws
+}
+
+func (o *Orchestrator) tryStartWS(ctx context.Context) bool {
 	hs, err := o.client.Handshake()
 	if err != nil {
 		nlog.Core().Warn("machine ws handshake failed, REST only", "error", err)
-		return
+		return false
 	}
 	if !hs.WebSocket.Enabled || hs.WebSocket.WSURL == "" {
 		nlog.Core().Info("machine: ws disabled by panel, REST only")
-		return
+		return false
 	}
 
 	wsCfg := panel.WSClientConfig{
@@ -288,7 +301,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		MachineID:        o.cfg.Machine.MachineID,
 	}
 
-	o.ws = panel.NewWSClient(
+	wsClient := panel.NewWSClient(
 		hs.WebSocket.WSURL,
 		o.cfg.Machine.Token,
 		0, // no single node_id
@@ -299,19 +312,27 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 	)
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
+	o.wsMu.Lock()
+	o.ws = wsClient
 	o.wsCancel = wsCancel
-	go o.ws.Run(wsCtx)
+	o.wsMu.Unlock()
+	go wsClient.Run(wsCtx)
 
 	nlog.Core().Info("machine: ws mux started")
+	return true
 }
 
 // onWSEvent routes a WS event to the correct node's channel.
-// sync.nodes is a machine-level event that triggers immediate rediscovery.
+// sync.nodes is a machine-level event that reconciles the node set immediately.
 func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 	// sync.nodes is a machine-level event, not per-node
 	if event.Type == panel.WSEventSyncNodes {
-		nlog.Core().Info("machine received sync.nodes, triggering immediate rediscovery")
-		go o.rediscover(o.runCtx)
+		nlog.Core().Info("machine received sync.nodes, reconciling nodes immediately", "count", len(event.Nodes))
+		if event.Nodes != nil {
+			go o.reconcileNodes(o.runCtx, event.Nodes)
+		} else {
+			go o.rediscover(o.runCtx)
+		}
 		return
 	}
 
@@ -383,7 +404,7 @@ func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
 // connectivity status and send capabilities.
 type machineNodePush struct {
 	nodeID int
-	ws     *panel.WSClient
+	getWS  func() *panel.WSClient
 }
 
 func (p *machineNodePush) Run(ctx context.Context) {
@@ -392,11 +413,19 @@ func (p *machineNodePush) Run(ctx context.Context) {
 }
 
 func (p *machineNodePush) IsConnected() bool {
-	return p.ws != nil && p.ws.IsConnected()
+	if p.getWS == nil {
+		return false
+	}
+	ws := p.getWS()
+	return ws != nil && ws.IsConnected()
 }
 
 func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
-	if p.ws == nil {
+	if p.getWS == nil {
+		return
+	}
+	ws := p.getWS()
+	if ws == nil {
 		return
 	}
 	payload := map[string]interface{}{
@@ -409,5 +438,5 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	}
 	payload["devices"] = strDevices
 	data, _ := json.Marshal(payload)
-	p.ws.SendRaw(panel.WSEventReportDevices, data)
+	ws.SendRaw(panel.WSEventReportDevices, data)
 }

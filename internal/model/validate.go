@@ -42,40 +42,28 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	return nil
 }
 
-// singboxUnsupportedTransports lists transport types that sing-box does not support.
-var singboxUnsupportedTransports = map[string]bool{
-	"xhttp":     true,
-	"splithttp": true,
+// xrayUnsupportedTransports lists transport types removed or unsupported by xray-core.
+var xrayUnsupportedTransports = map[string]bool{
+	"h2":   true,
+	"h3":   true,
+	"http": true,
+	"quic": true,
 }
 
 func validateTransportKernel(network, kernelType string) error {
 	net := strings.ToLower(strings.TrimSpace(network))
-	if kernelType == "singbox" && singboxUnsupportedTransports[net] {
-		return fmt.Errorf("transport %q is not supported by sing-box kernel; use xray kernel instead", net)
+	if kernelType == "xray" && xrayUnsupportedTransports[net] {
+		return fmt.Errorf("transport %q is not supported by xray-core; use xhttp, ws, grpc, httpupgrade, kcp, or tcp instead", net)
 	}
 	return nil
 }
 
-// ResolveKernelForTransport returns the kernel type required by the given
-// transport. If the configured kernel cannot handle the transport, it returns
-// the kernel that can. Otherwise it returns configuredKernel unchanged.
-// This is used in machine mode to auto-switch kernel per node.
-func ResolveKernelForTransport(network, configuredKernel string) string {
-	net := strings.ToLower(strings.TrimSpace(network))
-	if configuredKernel == "singbox" && singboxUnsupportedTransports[net] {
-		return "xray"
-	}
-	return configuredKernel
-}
-
 func normalizeKernelType(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "singbox", "sing-box":
-		return "singbox", nil
-	case "xray":
+	case "", "xray", "xray-core":
 		return "xray", nil
 	default:
-		return "", fmt.Errorf("unsupported kernel type %q", value)
+		return "", fmt.Errorf("unsupported kernel type %q (only xray is supported)", value)
 	}
 }
 

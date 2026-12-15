@@ -25,20 +25,20 @@
 
 ## Supported Protocols
 
-| Protocol | Xray | Sing-box |
-|----------|------|----------|
-| vmess | ✅ | ✅ |
-| vless | ✅ | ✅ |
-| trojan | ✅ | ✅ |
-| shadowsocks | ✅ | ✅ |
-| socks | ✅ | ✅ |
-| http | ✅ | ✅ |
-| wireguard | ✅ | ✅ |
-| tuic | ❌ | ✅ |
-| hysteria2 | ❌ | ✅ |
-| anytls | ❌ | ✅ |
-| naive | ❌ | ✅ |
-| mieru | ❌ | ✅ |
+| Protocol | Xray |
+|----------|------|
+| vmess | ✅ |
+| vless | ✅ |
+| trojan | ✅ |
+| shadowsocks | ✅ |
+| socks | ✅ |
+| http | ✅ |
+| wireguard | ✅ |
+| hysteria | ✅ |
+| freedom | ✅ |
+| blackhole | ✅ |
+| dns | ✅ |
+| loopback | ✅ |
 
 ## Core Fields
 

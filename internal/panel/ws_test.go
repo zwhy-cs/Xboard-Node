@@ -289,3 +289,49 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 		t.Errorf("unexpected DeltaUsers: %+v", received[0].DeltaUsers)
 	}
 }
+
+func TestWSClient_EmptyUsersEventDelivered(t *testing.T) {
+	usersData := json.RawMessage(`{"users":[],"timestamp":1237}`)
+	var received []WSEvent
+	ws := NewWSClient("ws://127.0.0.1:1", "tok", 1, WSClientConfig{}, func(event WSEvent) {
+		received = append(received, event)
+	}, nil, nil)
+
+	ws.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: usersData})
+
+	if len(received) != 1 {
+		t.Fatalf("expected empty sync.users event to be delivered, got %d events", len(received))
+	}
+	if received[0].Users == nil || len(received[0].Users) != 0 {
+		t.Fatalf("expected non-nil empty users slice, got %#v", received[0].Users)
+	}
+}
+
+func TestWSClient_SyncConfigDecodesPHPObjectMapAndCertMode(t *testing.T) {
+	raw := json.RawMessage(`{
+		"config": {
+			"protocol": "vless",
+			"server_port": 443,
+			"routes": [{"id": 1, "match": {"0": "*.a.com", "2": "*.b.com"}, "action": "block"}],
+			"cert_config": {"mode": "self", "domain": "example.com"}
+		},
+		"node_id": 9
+	}`)
+	var received []WSEvent
+	ws := NewWSClient("ws://127.0.0.1:1", "tok", 9, WSClientConfig{}, func(event WSEvent) {
+		received = append(received, event)
+	}, nil, nil)
+
+	ws.handleMessage(wsMessage{Event: WSEventSyncConfig, Data: raw})
+
+	if len(received) != 1 || received[0].Config == nil {
+		t.Fatalf("expected decoded sync.config event, got %#v", received)
+	}
+	cfg := received[0].Config
+	if len(cfg.Routes) != 1 || len(cfg.Routes[0].Match) != 2 || cfg.Routes[0].Match[0] != "*.a.com" || cfg.Routes[0].Match[1] != "*.b.com" {
+		t.Fatalf("unexpected decoded routes: %#v", cfg.Routes)
+	}
+	if cfg.CertConfig == nil || cfg.CertConfig.CertMode != "self" {
+		t.Fatalf("expected cert_config.mode normalized to cert_mode=self, got %#v", cfg.CertConfig)
+	}
+}

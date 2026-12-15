@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -177,7 +179,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 			}
 
 			// Check required top-level fields
-			for _, key := range []string{"log", "stats", "policy", "outbounds", "routing"} {
+			for _, key := range []string{"log", "dns", "stats", "policy", "outbounds", "routing"} {
 				if _, ok := parsed[key]; !ok {
 					t.Errorf("missing top-level key: %s", key)
 				}
@@ -335,7 +337,7 @@ func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
 				Ports:          []string{"80", "443-445"},
 				Networks:       []string{"tcp", "udp"},
 				SourceCIDRs:    []string{"192.168.1.0/24"},
-				SourcePorts:    []string{"1000-1002"},
+				SourcePorts:    []string{"1000:1002"},
 			},
 			Action: model.RouteAction{Type: "route", Target: "warp-jp"},
 		},
@@ -343,25 +345,27 @@ func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
 
 	routing := buildRouting(nil, customRules, nil)
 	xrayRules := routing["rules"].([]M)
-	if len(xrayRules) != 6 {
-		t.Fatalf("expected 6 rules, got %d", len(xrayRules))
+	// 1 combined custom rule (AND semantics) + 1 default private-IP block rule = 2
+	if len(xrayRules) != 2 {
+		t.Fatalf("expected 2 rules, got %d", len(xrayRules))
 	}
-	if xrayRules[0]["outboundTag"] != "warp-jp" {
-		t.Fatalf("expected first custom outbound warp-jp, got %v", xrayRules[0]["outboundTag"])
+	r := xrayRules[0]
+	if r["outboundTag"] != "warp-jp" {
+		t.Fatalf("expected first custom outbound warp-jp, got %v", r["outboundTag"])
 	}
-	if got := xrayRules[0]["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
+	if got := r["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
 		t.Fatalf("unexpected custom domains: %v", got)
 	}
-	if got := xrayRules[1]["port"]; got != "80,443-445" {
+	if got := r["port"]; got != "80,443-445" {
 		t.Fatalf("unexpected port matcher: %v", got)
 	}
-	if got := xrayRules[2]["network"]; got != "tcp,udp" {
+	if got := r["network"]; got != "tcp,udp" {
 		t.Fatalf("unexpected network matcher: %v", got)
 	}
-	if got := xrayRules[3]["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
+	if got := r["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
 		t.Fatalf("unexpected source cidr matcher: %v", got)
 	}
-	if got := xrayRules[4]["sourcePort"]; got != "1000-1002" {
+	if got := r["sourcePort"]; got != "1000-1002" {
 		t.Fatalf("unexpected source port matcher: %v", got)
 	}
 }
@@ -491,12 +495,14 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_SocksStats(t *testing.T) {
+func TestBuildConfig_SocksAccountsAndTLS(t *testing.T) {
 	nc := panel.NodeConfig{
 		Protocol:   "socks",
 		ServerPort: 1080,
+		TLS:        1,
+		ServerName: "socks.example.com",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -512,8 +518,164 @@ func TestBuildConfig_SocksStats(t *testing.T) {
 	}
 
 	a1 := accounts[0].(map[string]interface{})
-	if a1["email"] != "user@1" {
-		t.Errorf("expected email user@1 for socks account, got %v", a1["email"])
+	if a1["user"] != testUsers[0].UUID || a1["pass"] != testUsers[0].UUID {
+		t.Errorf("expected user/pass %s for socks account, got %v", testUsers[0].UUID, a1)
+	}
+	ss := ib["streamSettings"].(map[string]interface{})
+	if ss["security"] != "tls" {
+		t.Errorf("expected tls security for socks when TLS=1, got %v", ss["security"])
+	}
+}
+
+func TestBuildConfig_RealityServerPort(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 443,
+		Network:    "tcp",
+		TLS:        2,
+		Flow:       "xtls-rprx-vision",
+		TLSSettings: map[string]interface{}{
+			"private_key": "test-pk",
+			"short_id":    "abcd,1234",
+			"server_name": "www.example.com",
+			"server_port": "8443",
+		},
+	}
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	inbounds := cfg["inbounds"].([]M)
+	ss := inbounds[0]["streamSettings"].(M)
+	reality := ss["realitySettings"].(M)
+
+	if reality["dest"] != "www.example.com:8443" {
+		t.Fatalf("reality dest = %v, want www.example.com:8443", reality["dest"])
+	}
+	sids := reality["shortIds"].([]string)
+	if len(sids) != 2 || sids[0] != "abcd" || sids[1] != "1234" {
+		t.Fatalf("reality shortIds = %v, want [abcd 1234]", sids)
+	}
+	// Verify sockopt.reusePort was preserved
+	sockopt := ss["sockopt"].(M)
+	if sockopt["reusePort"] != true {
+		t.Fatalf("expected sockopt.reusePort=true to be preserved, got %v", sockopt)
+	}
+}
+
+func TestBuildConfig_Hysteria2SalamanderAndECH(t *testing.T) {
+	rawECH := []byte{0x01, 0x02, 0x03, 0x04}
+	echPEM := string(pem.EncodeToMemory(&pem.Block{Type: "ECH KEYS", Bytes: rawECH}))
+
+	nc := panel.NodeConfig{
+		Protocol:     "hysteria",
+		Version:      2,
+		ServerPort:   8443,
+		UpMbps:       100,
+		DownMbps:     200,
+		Obfs:         "salamander",
+		ObfsPassword: "secret-obfs-password",
+		ServerName:   "hy2.example.com",
+		TLSSettings: map[string]interface{}{
+			"server_name": "hy2.example.com",
+			"ech": map[string]interface{}{
+				"enabled": true,
+				"key":     echPEM,
+			},
+		},
+	}
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	inbounds := cfg["inbounds"].([]M)
+	ib := inbounds[0]
+	settings := ib["settings"].(M)
+	if settings["version"] != 2 {
+		t.Fatalf("hysteria settings.version = %v, want 2", settings["version"])
+	}
+	ss := ib["streamSettings"].(M)
+	fm, ok := ss["finalmask"].(M)
+	if !ok {
+		t.Fatalf("expected lowercase finalmask key in streamSettings, got keys: %v", ss)
+	}
+	udpMasks := fm["udp"].([]M)
+	if len(udpMasks) != 1 || udpMasks[0]["type"] != "salamander" {
+		t.Fatalf("unexpected finalmask.udp: %v", udpMasks)
+	}
+	maskSettings := udpMasks[0]["settings"].(M)
+	if maskSettings["password"] != "secret-obfs-password" {
+		t.Fatalf("unexpected salamander password: %v", maskSettings["password"])
+	}
+	qp := fm["quicParams"].(M)
+	if qp["brutalUp"] != "100 mbps" || qp["brutalDown"] != "200 mbps" {
+		t.Fatalf("unexpected quicParams: %v", qp)
+	}
+	tlsSettings := ss["tlsSettings"].(M)
+	if tlsSettings["serverName"] != "hy2.example.com" {
+		t.Fatalf("hysteria tls serverName = %v, want hy2.example.com", tlsSettings["serverName"])
+	}
+	if tlsSettings["echServerKeys"] != base64.StdEncoding.EncodeToString(rawECH) {
+		t.Fatalf("hysteria tls echServerKeys = %v", tlsSettings["echServerKeys"])
+	}
+	sockopt := ss["sockopt"].(M)
+	if sockopt["reusePort"] != true {
+		t.Fatalf("expected hysteria sockopt.reusePort=true, got %v", sockopt)
+	}
+}
+
+func TestBuildConfig_TrojanDoesNotMutateNodeSpec(t *testing.T) {
+	spec := testNodeSpec(&panel.NodeConfig{
+		Protocol:   "trojan",
+		ServerPort: 443,
+		TLS:        0,
+	})
+	_ = buildConfig(testKernelCfg, spec, testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	if spec.TLS != 0 {
+		t.Fatalf("buildTrojan mutated input NodeSpec.TLS from 0 to %d", spec.TLS)
+	}
+}
+
+func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 443,
+		Routes: []panel.RouteRule{
+			{
+				ID:     1,
+				Match:  []string{"regexp:.*\\.ads\\.com$", "full:exact.example.com", "1.2.3.4", "geoip:cn"},
+				Action: "block",
+			},
+			{
+				ID:     2,
+				Match:  []string{"*.dns.example"},
+				Action: "dns",
+			},
+		},
+	}
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	routing := cfg["routing"].(M)
+	rules := routing["rules"].([]M)
+
+	// 1 default block + 1 domain block + 1 ip block + 1 dns rule = 4
+	if len(rules) != 4 {
+		t.Fatalf("expected 4 rules, got %d", len(rules))
+	}
+	domains := rules[1]["domain"].([]string)
+	if domains[0] != "regexp:.*\\.ads\\.com$" || domains[1] != "full:exact.example.com" {
+		t.Fatalf("expected prefixed xray domain matchers preserved, got %v", domains)
+	}
+	ips := rules[2]["ip"].([]string)
+	if ips[0] != "1.2.3.4" || ips[1] != "geoip:cn" {
+		t.Fatalf("expected raw IP and geoip in ip matcher, got %v", ips)
+	}
+	if rules[3]["outboundTag"] != "dns-out" {
+		t.Fatalf("expected dns route outboundTag dns-out, got %v", rules[3]["outboundTag"])
+	}
+
+	// Verify dns-out outbound was auto-injected
+	foundDNSOut := false
+	for _, ob := range cfg["outbounds"].([]M) {
+		if ob["tag"] == "dns-out" && ob["protocol"] == "dns" {
+			foundDNSOut = true
+		}
+	}
+	if !foundDNSOut {
+		t.Fatal("expected dns-out outbound to be auto-added when dns route is present")
 	}
 }
 
@@ -570,5 +732,56 @@ func TestExtractECHServerKeys(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.expect)
 			}
 		})
+	}
+}
+
+func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
+	dir := t.TempDir()
+	customPath := filepath.Join(dir, "custom.json")
+	customJSON := `{
+		"dns": {"servers": ["1.1.1.1"], "queryStrategy": "UseIP"},
+		"outbounds": [{"protocol": "freedom", "tag": "extra-direct", "settings": {"domainStrategy": "UseIPv6"}}]
+	}`
+	if err := os.WriteFile(customPath, []byte(customJSON), 0o644); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+
+	kcfg := config.KernelConfig{
+		Type:         "xray",
+		LogLevel:     "warn",
+		CustomConfig: customPath,
+	}
+	nc := panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 443,
+	}
+
+	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+
+	dnsCfg, ok := cfg["dns"].(M)
+	if !ok {
+		t.Fatalf("missing dns block in config")
+	}
+	if dnsCfg["queryStrategy"] != "UseIPv4" {
+		t.Fatalf("dns.queryStrategy = %v, want UseIPv4", dnsCfg["queryStrategy"])
+	}
+	servers, ok := dnsCfg["servers"].([]string)
+	if !ok || len(servers) != 2 || servers[0] != "8.8.8.8" || servers[1] != "8.8.4.4" {
+		t.Fatalf("dns.servers = %v, want [8.8.8.8 8.8.4.4]", dnsCfg["servers"])
+	}
+
+	outbounds := cfg["outbounds"].([]M)
+	checkedFreedom := 0
+	for _, ob := range outbounds {
+		if ob["protocol"] == "freedom" {
+			checkedFreedom++
+			settings, ok := ob["settings"].(M)
+			if !ok || settings["domainStrategy"] != "ForceIPv4" {
+				t.Fatalf("freedom outbound %v domainStrategy = %v, want ForceIPv4", ob["tag"], settings)
+			}
+		}
+	}
+	if checkedFreedom < 2 {
+		t.Fatalf("expected at least 2 freedom outbounds checked, got %d", checkedFreedom)
 	}
 }
