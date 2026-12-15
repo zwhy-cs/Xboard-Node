@@ -222,9 +222,12 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 				}
 				// Handle PHP empty arrays [] serialized for struct/struct-pointer fields
 				// (e.g. "multiplex": [], "cert_config": [], "base_config": []).
+				// Return a typed nil map (never untyped nil) so ComposeDecodeHookFunc
+				// does not panic calling reflect.Value.Type() on a zero Value in
+				// subsequent hooks, while mapstructure.decodePtr still treats it as nil.
 				if f.Kind() == reflect.Slice && reflect.ValueOf(v).Len() == 0 {
 					if t.Kind() == reflect.Ptr && t.Elem().Kind() == reflect.Struct {
-						return nil, nil
+						return (map[string]interface{})(nil), nil
 					}
 					if t.Kind() == reflect.Struct {
 						return map[string]interface{}{}, nil
