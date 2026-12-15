@@ -51,5 +51,5 @@
 
 ## Best Practices
 
-- **Prefer** `custom_outbounds`: panel-managed, cross-kernel compatible
+- **Prefer** `custom_outbounds`: panel-managed, structured
 - **Use** `kernel.custom_outbound` only: when native fields are needed

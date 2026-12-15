@@ -1,6 +1,9 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // StandaloneConfig describes a locally-managed node that runs without panel
 // handshake, polling, reporting, or WebSocket sync.
@@ -116,14 +119,22 @@ func (c *Config) validateStandalone() error {
 	}
 
 	node := c.Standalone.Node
-	if node.Protocol == "" {
+	proto := strings.ToLower(strings.TrimSpace(node.Protocol))
+	if proto == "" {
 		return fmt.Errorf("standalone.node.protocol is required")
+	}
+	switch proto {
+	case "vless":
+		if node.TLS != 2 {
+			return fmt.Errorf("standalone.node.protocol %q only supports REALITY (tls=2)", node.Protocol)
+		}
+	case "shadowsocks":
+		// Supported
+	default:
+		return fmt.Errorf("standalone.node.protocol %q is not supported (only vless REALITY and shadowsocks)", node.Protocol)
 	}
 	if node.ServerPort <= 0 || node.ServerPort > 65535 {
 		return fmt.Errorf("standalone.node.server_port must be between 1 and 65535")
-	}
-	if node.TLS < 0 || node.TLS > 2 {
-		return fmt.Errorf("standalone.node.tls must be 0 (off), 1 (tls), or 2 (reality)")
 	}
 	if len(c.Standalone.Users) == 0 {
 		return fmt.Errorf("standalone.users must not be empty")

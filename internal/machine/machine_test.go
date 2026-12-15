@@ -2,6 +2,7 @@ package machine
 
 import (
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
@@ -100,5 +101,68 @@ func TestOnWSStatusReconnectRequestsRediscover(t *testing.T) {
 	case <-o.rediscoverCh:
 	default:
 		t.Fatal("expected WS reconnect to trigger machine rediscovery")
+	}
+}
+
+func TestStopNodeCleansUpStatusChannelAndPreventsStaleRegistration(t *testing.T) {
+	o := newTestOrchestrator()
+	mb := controlplane.NewNodeMailbox()
+	done := make(chan struct{})
+	cancelled := false
+	h := &nodeHandle{
+		cancel: func() {
+			cancelled = true
+			close(done)
+		},
+		done:    done,
+		mailbox: mb,
+	}
+	o.nodes[9] = h
+	o.mailboxes[9] = mb
+	o.registerNodeForMailbox(9, mb, make(chan controlplane.StatusChange, 1))
+
+	if _, ok := o.statuses[9]; !ok {
+		t.Fatal("expected status channel to be registered for active mailbox")
+	}
+
+	o.stopNode(9)
+
+	if !cancelled {
+		t.Fatal("expected stopNode to cancel node handle")
+	}
+	if _, ok := o.nodes[9]; ok {
+		t.Fatal("expected node handle removed")
+	}
+	if _, ok := o.mailboxes[9]; ok {
+		t.Fatal("expected mailbox removed")
+	}
+	if _, ok := o.statuses[9]; ok {
+		t.Fatal("expected status channel removed (must not leak on stopNode)")
+	}
+
+	// Late registration for the stopped mailbox must be ignored.
+	o.registerNodeForMailbox(9, mb, make(chan controlplane.StatusChange, 1))
+	if _, ok := o.statuses[9]; ok {
+		t.Fatal("late registerNodeForMailbox for stopped node must not leak status channel")
+	}
+}
+
+func TestApplyIntervalsHotUpdatesTickers(t *testing.T) {
+	o := newTestOrchestrator()
+	o.applyIntervals(panel.MachineBaseConfig{PullInterval: 60, PushInterval: 60})
+	o.discoveryTicker = time.NewTicker(o.pullInterval)
+	o.statusTicker = time.NewTicker(o.pushInterval)
+	defer o.discoveryTicker.Stop()
+	defer o.statusTicker.Stop()
+
+	o.applyIntervals(panel.MachineBaseConfig{PullInterval: 10, PushInterval: 15})
+	if o.pullInterval != 10*time.Second || o.pushInterval != 15*time.Second {
+		t.Fatalf("intervals = (%v, %v), want (10s, 15s)", o.pullInterval, o.pushInterval)
+	}
+
+	// Minimum clamping to 5s
+	o.applyIntervals(panel.MachineBaseConfig{PullInterval: 1, PushInterval: 2})
+	if o.pullInterval != 5*time.Second || o.pushInterval != 5*time.Second {
+		t.Fatalf("clamped intervals = (%v, %v), want (5s, 5s)", o.pullInterval, o.pushInterval)
 	}
 }

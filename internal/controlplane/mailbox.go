@@ -60,6 +60,22 @@ func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpe
 	}
 }
 
+// SyncUsersBaseline replaces the mailbox's user baseline with an authoritative
+// full snapshot obtained outside the mailbox (e.g., REST polling). Clearing
+// dirtyUsers/needsReconcile prevents a subsequent WS sync.user.delta event from
+// applying on top of stale users and resurrecting revoked/rotated UUIDs.
+func (m *NodeMailbox) SyncUsersBaseline(users []model.UserSpec) {
+	if users == nil {
+		users = []model.UserSpec{}
+	}
+	m.mu.Lock()
+	m.users = cloneUsers(users)
+	m.hasFullUserState = true
+	m.dirtyUsers = false
+	m.needsReconcile = false
+	m.mu.Unlock()
+}
+
 func (m *NodeMailbox) Apply(event Event) {
 	m.mu.Lock()
 	changed := false

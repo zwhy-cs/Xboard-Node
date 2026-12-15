@@ -48,8 +48,7 @@
 
 1. Structured `custom_route_rules` (highest priority)
 2. Raw `custom_routes`
-3. Built-in blocklist rules
-4. Panel routes
+3. Panel routes
 
 ## Kernel Compatibility
 
@@ -60,5 +59,5 @@
 
 ## Best Practices
 
-- **Prefer** `custom_route_rules`: cross-kernel compatible, panel-managed
+- **Prefer** `custom_route_rules`: panel-managed, structured
 - **Use** `custom_routes` only: when native features are needed (e.g., load balancing)

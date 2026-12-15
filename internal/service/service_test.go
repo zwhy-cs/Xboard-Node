@@ -5,8 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -106,10 +106,11 @@ func (f *fakeKernel) ClearGlobalDevices() {}
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()
 	s := &Service{
-		kernel:       k,
-		limiter:      sharedLimiter,
-		speedTracker: limiter.NewSpeedTracker(sharedLimiter),
-		cert:         cert.NewManager(config.CertConfig{}),
+		kernel:          k,
+		limiter:         sharedLimiter,
+		speedTracker:    limiter.NewSpeedTracker(sharedLimiter),
+		pullResults:     make(chan pullResult, 1),
+		resyncTriggerCh: make(chan struct{}, 1),
 	}
 	k.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	k.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
@@ -228,35 +229,37 @@ func TestApplyUserDeltaAddRotatesUUIDOnSingleUserWithoutStoppingKernel(t *testin
 	}
 }
 
-func TestApplyRemoteOverridesClearsCertWhenPanelRemovesCertConfig(t *testing.T) {
+func TestApplyRemoteOverridesIgnoresPanelCertConfig(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
-	s.cfg = &config.Config{Cert: config.CertConfig{CertDir: t.TempDir()}}
-	s.localCertCfg = s.cfg.Cert
+	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"}}
+	s.localKernelLogLevel = "warn"
 
 	changed, err := s.applyRemoteOverrides(context.Background(), &model.NodeSpec{
-		Protocol: "vless",
+		Protocol:       "vless",
+		KernelLogLevel: "info",
 		CertConfig: &config.CertConfig{
-			CertMode: "self",
-			Domain:   "node.example.com",
+			CertMode: "file",
+			CertFile: "/nonexistent/cert.pem",
+			KeyFile:  "/nonexistent/key.pem",
 		},
 	})
-	if err != nil || !changed || !s.cert.HasCert() {
-		t.Fatalf("expected panel self cert to be activated (changed=%v, hasCert=%v, err=%v)", changed, s.cert.HasCert(), err)
+	if err != nil {
+		t.Fatalf("expected panel cert_config to be ignored without error, got %v", err)
 	}
-
-	changed, err = s.applyRemoteOverrides(context.Background(), &model.NodeSpec{
-		Protocol:   "vless",
-		CertConfig: nil,
-	})
-	if err != nil || !changed || s.cert.HasCert() {
-		t.Fatalf("expected panel cert to be cleared when cert_config removed (changed=%v, hasCert=%v, err=%v)", changed, s.cert.HasCert(), err)
+	if changed {
+		t.Fatal("expected certChanged=false when panel cert_config is ignored")
+	}
+	if s.cfg.Kernel.LogLevel != "info" {
+		t.Fatalf("Kernel.LogLevel = %q, want info", s.cfg.Kernel.LogLevel)
 	}
 }
 
 type fakeSource struct {
-	bootstrap  controlplane.Bootstrap
-	resetCount int
+	bootstrap       controlplane.Bootstrap
+	resetCount      int
+	supportsPolling bool
+	pollFn          func(context.Context) (controlplane.Snapshot, error)
 }
 
 func (f *fakeSource) ResetETags() { f.resetCount++ }
@@ -264,14 +267,17 @@ func (f *fakeSource) ResetETags() { f.resetCount++ }
 func (f *fakeSource) Initial(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
 	return f.bootstrap, nil
 }
-func (f *fakeSource) Poll(context.Context) (controlplane.Snapshot, error) {
+func (f *fakeSource) Poll(ctx context.Context) (controlplane.Snapshot, error) {
+	if f.pollFn != nil {
+		return f.pollFn(ctx)
+	}
 	return controlplane.Snapshot{}, nil
 }
 func (f *fakeSource) Discover(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.PushClient, error) {
 	return nil, nil
 }
 func (f *fakeSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
-func (f *fakeSource) SupportsPolling() bool            { return false }
+func (f *fakeSource) SupportsPolling() bool            { return f.supportsPolling }
 func (f *fakeSource) SupportsDiscovery() bool          { return false }
 
 func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
@@ -279,9 +285,8 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 	s := newTestService(k)
 	s.cfg = &config.Config{
 		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
-		Cert:   config.CertConfig{CertDir: t.TempDir()},
 	}
-	s.localCertCfg = s.cfg.Cert
+	s.localKernelLogLevel = "warn"
 	s.source = &fakeSource{
 		bootstrap: controlplane.Bootstrap{
 			Config: &model.NodeSpec{
@@ -291,8 +296,9 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 				TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "zero-users.example.com"},
 				KernelLogLevel: "info",
 				CertConfig: &config.CertConfig{
-					CertMode: "self",
-					Domain:   "zero-users.example.com",
+					CertMode:    "dns",
+					DNSProvider: "invalid-provider",
+					Domain:      "zero-users.example.com",
 				},
 			},
 			Users: nil,
@@ -305,80 +311,71 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 	if k.startCalls != 0 {
 		t.Fatalf("expected kernel not to start with 0 users, got startCalls=%d", k.startCalls)
 	}
-	if !s.cert.HasCert() {
-		t.Fatal("expected panel cert_config to be applied during zero-user initialSetup")
-	}
 	if s.cfg.Kernel.LogLevel != "info" {
 		t.Fatalf("Kernel.LogLevel = %q, want info", s.cfg.Kernel.LogLevel)
 	}
 
-	// When the first user arrives later, kernel starts with the already-applied cert.
+	// When the first user arrives later, kernel starts cleanly without TLS cert.
 	s.applyUserDelta(context.Background(), "add", []model.UserSpec{{ID: 1, UUID: "uuid-1"}})
 	if k.startCalls != 1 {
 		t.Fatalf("expected kernel to start after first user added, got startCalls=%d", k.startCalls)
 	}
-	if !k.lastStartTLS.HasCert() {
-		t.Fatal("expected kernel.Start to receive panel TLS cert after zero-user cold start")
+	if k.lastStartTLS.HasCert() {
+		t.Fatal("expected kernel.Start to receive empty TLSCert for REALITY/Shadowsocks")
 	}
 }
 
-func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnCertError(t *testing.T) {
-	k := &fakeKernel{running: true}
+func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnReloadFailure(t *testing.T) {
+	k := &fakeKernel{
+		running:   true,
+		reloadErr: errors.New("reload failed"),
+		startErr:  errors.New("start failed"),
+	}
 	s := newTestService(k)
 	s.cfg = &config.Config{
 		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
-		Cert:   config.CertConfig{CertDir: t.TempDir()},
 	}
-	s.localCertCfg = s.cfg.Cert
+	s.localKernelLogLevel = "warn"
 	src := &fakeSource{}
 	s.source = src
 
 	initialCfg := &model.NodeSpec{
-		Protocol:    "vless",
-		ServerPort:  443,
-		TLS:         2,
-		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
-		CertConfig:  &config.CertConfig{CertMode: "self", Domain: "ok.example.com"},
-	}
-	if _, err := s.applyRemoteOverrides(context.Background(), initialCfg); err != nil {
-		t.Fatalf("initial applyRemoteOverrides() error = %v", err)
+		Protocol:       "vless",
+		ServerPort:     443,
+		TLS:            2,
+		KernelLogLevel: "warn",
+		TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
 	}
 	s.lastConfig = initialCfg
 	s.lastConfigHash = computeConfigHash(initialCfg)
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
-	origCert := s.cert.TLSCert()
 
-	// Push config update with an unreadable cert_file — must NOT commit hash or reload kernel.
-	badCfg := &model.NodeSpec{
-		Protocol:    "vless",
-		ServerPort:  8443,
-		TLS:         2,
-		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
-		CertConfig: &config.CertConfig{
-			CertMode: "file",
-			CertFile: "/nonexistent/cert.pem",
-			KeyFile:  "/nonexistent/key.pem",
-		},
+	nextCfg := &model.NodeSpec{
+		Protocol:       "vless",
+		ServerPort:     8443,
+		TLS:            2,
+		KernelLogLevel: "debug",
+		TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
 	}
 	s.handleWSEvent(context.Background(), controlplane.Event{
 		Type:   controlplane.EventSyncConfig,
-		Config: badCfg,
+		Config: nextCfg,
 	})
 
-	if k.reloadCalls != 0 {
-		t.Fatalf("expected 0 kernel reload calls on cert error, got %d", k.reloadCalls)
+	if k.reloadCalls != 1 {
+		t.Fatalf("expected 1 kernel reload call, got %d", k.reloadCalls)
 	}
 	if s.lastConfig != initialCfg {
-		t.Fatal("expected lastConfig to remain initialCfg after failed cert override")
+		t.Fatal("expected lastConfig to roll back to initialCfg after failed reload")
 	}
 	if s.lastConfigHash != computeConfigHash(initialCfg) {
 		t.Fatal("expected lastConfigHash unchanged so next poll can retry")
 	}
-	if src.resetCount == 0 {
-		t.Fatal("expected ResetETags to be called on failed WS cert override")
+	if s.cfg.Kernel.LogLevel != "warn" {
+		t.Fatalf("expected Kernel.LogLevel rolled back to warn, got %q", s.cfg.Kernel.LogLevel)
 	}
-	if string(s.cert.TLSCert().CertPEM) != string(origCert.CertPEM) {
-		t.Fatal("expected original TLS cert to stay active after failed cert override")
+	if src.resetCount == 0 {
+		t.Fatal("expected ResetETags to be called on failed WS reload")
 	}
 }
 
@@ -391,9 +388,7 @@ func TestApplyPullResultResetsETagsOnReloadFailure(t *testing.T) {
 	s := newTestService(k)
 	s.cfg = &config.Config{
 		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
-		Cert:   config.CertConfig{CertDir: t.TempDir()},
 	}
-	s.localCertCfg = s.cfg.Cert
 	src := &fakeSource{}
 	s.source = src
 
@@ -429,25 +424,197 @@ func TestApplyPullResultResetsETagsOnReloadFailure(t *testing.T) {
 	}
 }
 
+func TestApplyPullResultAppliesUsersWhenConfigReloadFails(t *testing.T) {
+	k := &fakeKernel{
+		running:   true,
+		reloadErr: errors.New("port in use"),
+		startErr:  errors.New("port in use"),
+	}
+	s := newTestService(k)
+	s.cfg = &config.Config{
+		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
+	}
+	src := &fakeSource{}
+	s.source = src
+	mb := controlplane.NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "uuid-old"}}, nil)
+	mb.MarkReady()
+	s.machineMailbox = mb
 
-func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
+	initialCfg := &model.NodeSpec{
+		Protocol:    "vless",
+		ServerPort:  443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+	}
+	s.lastConfig = initialCfg
+	s.lastConfigHash = computeConfigHash(initialCfg)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-old"}})
+
+	var appliedUsers []model.UserSpec
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		appliedUsers = append([]model.UserSpec(nil), users...)
+	}
+
+	nextCfg := &model.NodeSpec{
+		Protocol:    "vless",
+		ServerPort:  8443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+	}
+	rotatedUsers := []model.UserSpec{{ID: 1, UUID: "uuid-rotated"}}
+	s.applyPullResult(context.Background(), pullResult{
+		config:     nextCfg,
+		configHash: computeConfigHash(nextCfg),
+		users:      rotatedUsers,
+		userHash:   computeUserHash(rotatedUsers),
+	})
+
+	if s.lastConfig != initialCfg {
+		t.Fatal("expected lastConfig rolled back after failed reload")
+	}
+	if k.updateCalls != 1 {
+		t.Fatalf("expected UpdateUsers to be called on running kernel when config reload fails, got %d", k.updateCalls)
+	}
+	if len(appliedUsers) != 1 || appliedUsers[0].UUID != "uuid-rotated" {
+		t.Fatalf("appliedUsers = %+v, want uuid-rotated", appliedUsers)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "uuid-rotated" {
+		t.Fatalf("lastUsers = %+v, want uuid-rotated", s.lastUsers)
+	}
+
+	// Verify mailbox baseline was synced so subsequent WS delta does not resurrect uuid-old.
+	mb.Apply(controlplane.Event{
+		Type:        controlplane.EventSyncUserDelta,
+		DeltaAction: "add",
+		DeltaUsers:  []model.UserSpec{{ID: 2, UUID: "uuid-2"}},
+	})
+	drained := mb.DrainIfReady()
+	byID := make(map[int]string, len(drained.Users))
+	for _, u := range drained.Users {
+		byID[u.ID] = u.UUID
+	}
+	if byID[1] != "uuid-rotated" {
+		t.Fatalf("mailbox user 1 UUID = %q, want uuid-rotated", byID[1])
+	}
+}
+
+func TestApplyPullResultSyncsMachineMailboxBaseline(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"}}
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "aes-128-gcm"}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
+
+	mb := controlplane.NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "old-uuid"}}, s.lastConfig)
+	mb.MarkReady()
+	s.machineMailbox = mb
+
+	newUsers := []model.UserSpec{{ID: 1, UUID: "new-uuid"}}
+	s.applyPullResult(context.Background(), pullResult{
+		users:    newUsers,
+		userHash: computeUserHash(newUsers),
+	})
+
+	mb.Apply(controlplane.Event{
+		Type:        controlplane.EventSyncUserDelta,
+		DeltaAction: "add",
+		DeltaUsers:  []model.UserSpec{{ID: 2, UUID: "u2"}},
+	})
+	state := mb.DrainIfReady()
+	byID := make(map[int]string, len(state.Users))
+	for _, u := range state.Users {
+		byID[u.ID] = u.UUID
+	}
+	if byID[1] != "new-uuid" || byID[2] != "u2" {
+		t.Fatalf("unexpected mailbox users after REST sync + WS delta: %+v", byID)
+	}
+}
+
+func TestPullViaAPIAsyncForceQueuesWhenInFlightAndBypassesBackoff(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.pullBackoff.onFailure() // would cause non-forced pull to skip
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	src := &fakeSource{
+		supportsPolling: true,
+		pollFn: func(ctx context.Context) (controlplane.Snapshot, error) {
+			started <- struct{}{}
+			<-release
+			return controlplane.Snapshot{}, nil
+		},
+	}
+	s.source = src
+
+	// Forced pull must bypass backoff and start immediately.
+	s.pullViaAPIAsyncForce(context.Background())
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected forced pull to bypass backoff and start immediately")
+	}
+
+	// Second forced pull while first is in-flight must queue a resync trigger.
+	s.pullViaAPIAsyncForce(context.Background())
+	if !s.resyncQueued.Load() {
+		t.Fatal("expected resyncQueued=true while another pull is in-flight")
+	}
+
+	close(release)
+	select {
+	case <-s.resyncTriggerCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected resyncTriggerCh to fire after in-flight pull finished")
+	}
+}
+
+func TestUpdateIntervalsResetsTickersAndRespectsLocalOverride(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{}
+	s.pushInterval = 60
+	s.pullInterval = 60
+	s.reportTicker = time.NewTicker(60 * time.Second)
+	s.pullTicker = time.NewTicker(60 * time.Second)
+	defer s.reportTicker.Stop()
+	defer s.pullTicker.Stop()
+
+	s.updateIntervals(20, 10)
+	if s.pushInterval != 20 || s.pullInterval != 10 {
+		t.Fatalf("intervals = (%d, %d), want (20, 10)", s.pushInterval, s.pullInterval)
+	}
+
+	// Clamp below 5s minimum.
+	s.updateIntervals(1, 2)
+	if s.pushInterval != 5 || s.pullInterval != 5 {
+		t.Fatalf("clamped intervals = (%d, %d), want (5, 5)", s.pushInterval, s.pullInterval)
+	}
+
+	// Local config pins must take precedence over panel base_config.
+	s.cfg.Node.PullInterval = 30
+	s.pullInterval = 30
+	s.updateIntervals(45, 10)
+	if s.pushInterval != 45 || s.pullInterval != 30 {
+		t.Fatalf("pinned intervals = (%d, %d), want (45, 30)", s.pushInterval, s.pullInterval)
+	}
+}
+
+func TestValidateNodeRuntimeIgnoresLeftoverCertConfig(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
 	err := validateNodeRuntime(cfg, []string{"vless", "shadowsocks"}, &model.NodeSpec{
 		Protocol: "shadowsocks",
+		Cipher:   "aes-128-gcm",
 		CertConfig: &config.CertConfig{
 			CertMode:    "dns",
 			DNSProvider: "3123123",
 			Domain:      "example.com",
 		},
 	}, kernel.TLSCert{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if err.Error() == "" {
-		t.Fatal("expected non-empty error")
-	}
-	if got := err.Error(); !strings.HasPrefix(got, `unsupported cert_config.dns_provider "3123123" (supported: `) {
-		t.Fatalf("unexpected error: %v", got)
+	if err != nil {
+		t.Fatalf("expected leftover cert_config to be ignored for shadowsocks/REALITY, got %v", err)
 	}
 }
 
@@ -469,10 +636,66 @@ func TestValidateNodeRuntimeRejectsNonRealityVLESSAndOtherProtocols(t *testing.T
 	}
 
 	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
+		Protocol:  "shadowsocks",
+		Cipher:    "2022-blake3-aes-128-gcm",
+		ServerKey: "test-server-key",
+	}, kernel.TLSCert{}); err != nil {
+		t.Fatalf("expected shadowsocks 2022 with server_key to pass validation, got %v", err)
+	}
+
+	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
 		Protocol: "shadowsocks",
 		Cipher:   "2022-blake3-aes-128-gcm",
+	}, kernel.TLSCert{}); err == nil || !strings.Contains(err.Error(), "server_key") {
+		t.Fatalf("expected SS-2022 without server_key to be rejected, got %v", err)
+	}
+
+	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
+		Protocol:  "shadowsocks",
+		Cipher:    "2022-blake3-chacha20-poly1305",
+		ServerKey: "test-server-key",
+	}, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected 2022-blake3-chacha20-poly1305 multi-user to be rejected")
+	}
+}
+
+func TestValidateNodeRuntimeAllowsRealityWithDestHostnameAndRejectsBadTransport(t *testing.T) {
+	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
+
+	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      2,
+		Network:  "tcp",
+		TLSSettings: map[string]any{
+			"private_key": "test-key",
+			"dest":        "www.example.com:443",
+		},
 	}, kernel.TLSCert{}); err != nil {
-		t.Fatalf("expected shadowsocks to pass validation, got %v", err)
+		t.Fatalf("expected REALITY with dest hostname to pass, got %v", err)
+	}
+
+	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      2,
+		Network:  "tcp",
+		TLSSettings: map[string]any{
+			"private_key": "test-key",
+			"dest":        ":443",
+		},
+	}, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected REALITY with port-only dest and no server_name to be rejected")
+	}
+
+	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      2,
+		Network:  "ws",
+		TLSSettings: map[string]any{
+			"private_key": "test-key",
+			"server_name": "www.example.com",
+		},
+	}, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected REALITY with ws transport to be rejected")
 	}
 }
 

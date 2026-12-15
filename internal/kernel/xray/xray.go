@@ -68,6 +68,10 @@ type Xray struct {
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
 	running atomic.Bool
+
+	// Optional test hooks (nil in production).
+	userManagerOverride xrayProxy.UserManager
+	rebuildFn           func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error
 }
 
 func New(cfg config.KernelConfig) *Xray {
@@ -374,9 +378,10 @@ func (x *Xray) ClearGlobalDevices() {}
 // ─── User management (non-disruptive where possible) ────────────────────────
 
 // AddUsers adds new users to the running kernel via xray's UserManager API.
-// For protocols that support UserManager (vmess, vless, trojan, shadowsocks,
-// hysteria), this is truly hitless — no restart, no connection disruption.
-// For unsupported protocols (socks, http), falls back to full restart.
+// For the supported protocols (vless REALITY and shadowsocks), this is hitless
+// — no restart, no connection disruption. If UserManager is unavailable, or if
+// removing an old credential on UUID rotation or adding a user fails, AddUsers
+// falls back to a full instance rebuild so stale credentials can never survive.
 //
 // Delta "add" events also carry property updates (speed/device limits) for
 // existing users, so this method always merges properties and refreshes the
@@ -424,7 +429,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, merged, t); err != nil {
+		if err := x.rebuild(nc, merged, t); err != nil {
 			return 0, err
 		}
 		return len(toAdd), nil
@@ -432,38 +437,64 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	t := x.tls
 	x.mu.Unlock()
 
-	ctx := context.Background()
-
-	// For UUID-rotated users: remove old credentials, update dispatcher policy,
-	// and interrupt active old connections before registering the new credentials.
-	if len(toReplaceOld) > 0 {
-		for _, old := range toReplaceOld {
-			email := userEmail(old.ID)
-			if err := um.RemoveUser(ctx, email); err != nil {
-				nlog.Core().Debug("xray: RemoveUser skipped before UUID rotation", "user", old.ID, "error", err)
-			}
+	// Pre-build all new accounts before mutating UserManager or dispatcher
+	// so invalid credentials never leave the kernel half-updated.
+	memUsers := make([]*protocol.MemoryUser, len(toAdd))
+	for i, u := range toAdd {
+		mu, err := toMemoryUser(proto, nc, u)
+		if err != nil {
+			return 0, fmt.Errorf("build user %d: %w", u.ID, err)
 		}
+		memUsers[i] = mu
 	}
 
-	x.updateDispatcherLimits(merged)
-	if len(toReplaceOld) > 0 {
-		x.closeUsersInDispatcher(toReplaceOld)
+	ctx := context.Background()
+	needsRebuild := false
+	var rebuildReason error
+
+	// For UUID-rotated users: remove old credentials before registering new ones.
+	// Any error other than benign "not found" triggers a full rebuild so revoked
+	// credentials can never survive in the inbound validator.
+	for _, old := range toReplaceOld {
+		email := userEmail(old.ID)
+		if err := um.RemoveUser(ctx, email); err != nil {
+			if isUserNotFoundErr(err) {
+				nlog.Core().Debug("xray: RemoveUser skipped before UUID rotation (already absent)", "user", old.ID, "error", err)
+				continue
+			}
+			nlog.Core().Warn("xray: RemoveUser failed during UUID rotation, falling back to full rebuild", "user", old.ID, "error", err)
+			needsRebuild = true
+			rebuildReason = fmt.Errorf("remove rotated user %d: %w", old.ID, err)
+			break
+		}
 	}
 
 	added := 0
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			continue
+	if !needsRebuild {
+		x.updateDispatcherLimits(merged)
+		if len(toReplaceOld) > 0 {
+			x.closeUsersInDispatcher(toReplaceOld)
 		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			continue
+
+		for i, mu := range memUsers {
+			if err := um.AddUser(ctx, mu); err != nil {
+				nlog.Core().Warn("xray: AddUser failed, falling back to full rebuild", "user", toAdd[i].ID, "error", err)
+				needsRebuild = true
+				rebuildReason = fmt.Errorf("add user %d: %w", toAdd[i].ID, err)
+				break
+			}
+			added++
 		}
-		added++
+	}
+
+	if needsRebuild {
+		if err := x.rebuild(nc, merged, t); err != nil {
+			return 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
+		}
+		return len(toAdd), nil
 	}
 
 	// Update bookkeeping with full merged list (new users + updated properties).
@@ -518,22 +549,39 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: RemoveUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, kept, t); err != nil {
+		if err := x.rebuild(nc, kept, t); err != nil {
 			return 0, err
 		}
 		return removed, nil
 	}
+	nc := x.nodeConfig
+	t := x.tls
 	x.mu.Unlock()
 
 	ctx := context.Background()
 	actualRemoved := 0
+	needsRebuild := false
+	var rebuildReason error
 	for _, u := range removedSpecs {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
-			continue
+			if isUserNotFoundErr(err) {
+				nlog.Core().Debug("xray: RemoveUser skipped (already absent)", "user", u.ID, "error", err)
+				continue
+			}
+			nlog.Core().Warn("xray: RemoveUser failed, falling back to full rebuild", "user", u.ID, "error", err)
+			needsRebuild = true
+			rebuildReason = fmt.Errorf("remove user %d: %w", u.ID, err)
+			break
 		}
 		actualRemoved++
+	}
+
+	if needsRebuild {
+		if err := x.rebuild(nc, kept, t); err != nil {
+			return 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
+		}
+		return removed, nil
 	}
 
 	x.mu.Lock()
@@ -584,7 +632,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: UpdateUsers fallback to restart", "reason", umErr)
-		if err = x.Start(nc, users, t); err != nil {
+		if err = x.rebuild(nc, users, t); err != nil {
 			return 0, 0, err
 		}
 		return
@@ -592,30 +640,61 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	t := x.tls
 	x.mu.Unlock()
 
+	// Pre-build all added/rotated accounts before mutating UserManager or dispatcher
+	// so invalid credentials never leave the kernel half-updated.
+	memUsers := make([]*protocol.MemoryUser, len(toAdd))
+	for i, u := range toAdd {
+		mu, buildErr := toMemoryUser(proto, nc, u)
+		if buildErr != nil {
+			return 0, 0, fmt.Errorf("build user %d: %w", u.ID, buildErr)
+		}
+		memUsers[i] = mu
+	}
+
 	ctx := context.Background()
+	needsRebuild := false
+	var rebuildReason error
 
 	// Remove first, update dispatcher policy, terminate old active connections,
 	// then add new/rotated credentials so fresh connections are never disrupted.
+	// Any RemoveUser error other than benign "not found", or any AddUser error,
+	// falls back to a full rebuild so stale credentials can never survive.
 	for _, u := range toRemove {
 		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+		if rmErr := um.RemoveUser(ctx, email); rmErr != nil {
+			if isUserNotFoundErr(rmErr) {
+				nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers (already absent)", "user", u.ID, "error", rmErr)
+				continue
+			}
+			nlog.Core().Warn("xray: RemoveUser failed in UpdateUsers, falling back to full rebuild", "user", u.ID, "error", rmErr)
+			needsRebuild = true
+			rebuildReason = fmt.Errorf("remove user %d: %w", u.ID, rmErr)
+			break
 		}
 	}
-	x.updateDispatcherLimits(users)
-	x.closeUsersInDispatcher(toRemove)
 
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
-			continue
+	if !needsRebuild {
+		x.updateDispatcherLimits(users)
+		x.closeUsersInDispatcher(toRemove)
+
+		for i, mu := range memUsers {
+			if addErr := um.AddUser(ctx, mu); addErr != nil {
+				nlog.Core().Warn("xray: AddUser failed in UpdateUsers, falling back to full rebuild", "user", toAdd[i].ID, "error", addErr)
+				needsRebuild = true
+				rebuildReason = fmt.Errorf("add user %d: %w", toAdd[i].ID, addErr)
+				break
+			}
 		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
+	}
+
+	if needsRebuild {
+		if err = x.rebuild(nc, users, t); err != nil {
+			return 0, 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
 		}
+		return added, removed, nil
 	}
 
 	x.mu.Lock()
@@ -631,12 +710,28 @@ var _ kernel.Kernel = (*Xray)(nil)
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
+func (x *Xray) rebuild(nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if x.rebuildFn != nil {
+		return x.rebuildFn(nc, users, tls)
+	}
+	return x.Start(nc, users, tls)
+}
+
+func isUserNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
 // getUserManager extracts the UserManager from the running xray instance's
 // inbound handler. Must be called with x.mu held.
-// Returns error for protocols that don't support UserManager (socks, http).
 func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 	if x.instance == nil {
 		return nil, fmt.Errorf("instance is nil")
+	}
+	if x.userManagerOverride != nil {
+		return x.userManagerOverride, nil
 	}
 
 	im := x.instance.GetFeature(inbound.ManagerType())
@@ -672,7 +767,7 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	email := userEmail(u.ID)
 	mu := &protocol.MemoryUser{Email: email, Level: 0}
 
-	switch proto {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
 	case "vless":
 		id, err := uuid.ParseString(u.UUID)
 		if err != nil {
@@ -690,7 +785,10 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	case "shadowsocks":
 		cipher := ""
 		if nc != nil {
-			cipher = nc.Cipher
+			cipher = normalizeShadowsocksCipher(nc.Cipher)
+		}
+		if cipher == "2022-blake3-chacha20-poly1305" {
+			return nil, fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", nc.Cipher)
 		}
 		if key, isSS2022 := ss2022UserKey(cipher, u.UUID); isSS2022 {
 			// 2022-blake3 multi-user mode: must match Helper::uuidToBase64 encoding.
@@ -700,8 +798,11 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			}
 			mu.Account = acc
 		} else {
-			// Traditional SS — build via AsAccount path.
-			ct := parseCipherType(cipher)
+			// Traditional AEAD SS — build via AsAccount path.
+			ct, err := parseCipherType(cipher)
+			if err != nil {
+				return nil, err
+			}
 			cipherObj, err := (&shadowsocks.Account{CipherType: ct, Password: u.UUID}).AsAccount()
 			if err != nil {
 				return nil, fmt.Errorf("build ss account: %w", err)
@@ -716,19 +817,21 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	return mu, nil
 }
 
-// parseCipherType maps a cipher name string to the xray CipherType enum.
-func parseCipherType(cipher string) shadowsocks.CipherType {
-	switch strings.ToLower(strings.TrimSpace(cipher)) {
+// parseCipherType maps a traditional Shadowsocks AEAD cipher name string to
+// the xray CipherType enum. Unknown ciphers return an error instead of
+// silently falling back.
+func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
+	switch normalizeShadowsocksCipher(cipher) {
 	case "aes-128-gcm", "aead_aes_128_gcm":
-		return shadowsocks.CipherType_AES_128_GCM
+		return shadowsocks.CipherType_AES_128_GCM, nil
 	case "aes-256-gcm", "aead_aes_256_gcm":
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_AES_256_GCM, nil
 	case "chacha20-ietf-poly1305", "chacha20-poly1305", "aead_chacha20_poly1305":
-		return shadowsocks.CipherType_CHACHA20_POLY1305
+		return shadowsocks.CipherType_CHACHA20_POLY1305, nil
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
-		return shadowsocks.CipherType_XCHACHA20_POLY1305
+		return shadowsocks.CipherType_XCHACHA20_POLY1305, nil
 	default:
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_UNKNOWN, fmt.Errorf("unsupported shadowsocks cipher %q", cipher)
 	}
 }
 
@@ -749,7 +852,10 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
 func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, error) {
-	cfgMap := buildConfig(cfg, nc, users, tls)
+	cfgMap, err := buildConfigValidated(cfg, nc, users, tls)
+	if err != nil {
+		return nil, err
+	}
 	data, err := json.MarshalIndent(cfgMap, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)

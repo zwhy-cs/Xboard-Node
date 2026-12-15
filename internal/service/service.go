@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/cert"
-	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -27,18 +26,17 @@ import (
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
+const finalReportTimeout = 3 * time.Second
+
 type Service struct {
-	cfg          *config.Config
-	source       controlplane.Source
-	sink         controlplane.Sink
-	kernel       kernel.Kernel
-	tracker      *tracker.Tracker
-	limiter      *limiter.Limiter
-	speedTracker *limiter.SpeedTracker
-	cert                *cert.Manager
-	localCertCfg        config.CertConfig
+	cfg                 *config.Config
+	source              controlplane.Source
+	sink                controlplane.Sink
+	kernel              kernel.Kernel
+	tracker             *tracker.Tracker
+	limiter             *limiter.Limiter
+	speedTracker        *limiter.SpeedTracker
 	localKernelLogLevel string
-	panelCertActive     bool
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -55,6 +53,8 @@ type Service struct {
 
 	pushInterval int // seconds
 	pullInterval int // seconds
+	reportTicker *time.Ticker
+	pullTicker   *time.Ticker
 
 	lastUserHash   string     // hash of user list for change detection
 	lastConfigHash string     // hash of full config for change detection
@@ -64,6 +64,10 @@ type Service struct {
 	// pushActive prevents overlapping push/pull goroutines.
 	pushActive atomic.Bool
 	pullActive atomic.Bool
+	// resyncQueued records a forced WS reconnect/resync pull requested while
+	// another pull was already in-flight so it runs immediately afterwards.
+	resyncQueued    atomic.Bool
+	resyncTriggerCh chan struct{}
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
 
@@ -72,7 +76,6 @@ type Service struct {
 	wsStatusCh       chan controlplane.StatusChange // receives push connectivity notifications
 	wsCancel         context.CancelFunc             // cancels the WS client goroutine
 	wsDisconnectAt   time.Time                      // when WS last disconnected (zero if connected)
-	wsResyncPending  atomic.Bool
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
@@ -82,11 +85,12 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config      *model.NodeSpec
-	users       []model.UserSpec
-	configHash  string
-	userHash    string
-	certChanged bool
+	config       *model.NodeSpec
+	users        []model.UserSpec
+	configHash   string
+	userHash     string
+	pushInterval int
+	pullInterval int
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -139,42 +143,41 @@ func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Serv
 }
 
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
-	certMgr := cert.NewManager(cfg.Cert)
-
 	k := xray.New(cfg.Kernel)
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 
 	return &Service{
-		cfg:          cfg,
-		source:       cp,
-		sink:         cp,
-		kernel:       k,
-		tracker:      tracker.New(),
-		limiter:      l,
-		speedTracker: st,
-		cert:                certMgr,
-		localCertCfg:        cfg.Cert,
+		cfg:                 cfg,
+		source:              cp,
+		sink:                cp,
+		kernel:              k,
+		tracker:             tracker.New(),
+		limiter:             l,
+		speedTracker:        st,
 		localKernelLogLevel: cfg.Kernel.LogLevel,
-		wsEvents:     make(chan controlplane.Event, 16),
-		wsStatusCh:   make(chan controlplane.StatusChange, 4),
-		pullResults:  make(chan pullResult, 1),
+		wsEvents:            make(chan controlplane.Event, 16),
+		wsStatusCh:          make(chan controlplane.StatusChange, 4),
+		pullResults:         make(chan pullResult, 1),
+		resyncTriggerCh:     make(chan struct{}, 1),
 	}
 }
 
 func (s *Service) Run(ctx context.Context) error {
-	// Start cert manager (handles auto-TLS or manual cert verification)
-	if err := s.cert.Start(ctx); err != nil {
-		return fmt.Errorf("cert manager: %w", err)
+	if s.resyncTriggerCh == nil {
+		s.resyncTriggerCh = make(chan struct{}, 1)
 	}
-	defer s.cert.Stop()
 
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
 	}
-	defer s.kernel.Stop()
+	var stopKernelOnce sync.Once
+	stopKernel := func() {
+		stopKernelOnce.Do(s.kernel.Stop)
+	}
+	defer stopKernel()
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
@@ -182,6 +185,8 @@ func (s *Service) Run(ctx context.Context) error {
 	pullInterval := time.Duration(math.Max(float64(s.pullInterval), 5)) * time.Second
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
+	s.reportTicker = reportTicker
+	s.pullTicker = pullTicker
 	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
@@ -190,8 +195,12 @@ func (s *Service) Run(ctx context.Context) error {
 	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
 
 	defer trackTicker.Stop()
-	defer reportTicker.Stop()
-	defer pullTicker.Stop()
+	defer func() {
+		reportTicker.Stop()
+		pullTicker.Stop()
+		s.reportTicker = nil
+		s.pullTicker = nil
+	}()
 	defer deviceReportTicker.Stop()
 	defer wsDiscoveryTicker.Stop()
 
@@ -200,15 +209,15 @@ func (s *Service) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// Stop kernel first so the listening port is released immediately,
+			// then send the final report with a bounded timeout so an
+			// unreachable panel never blocks shutdown or node replacement.
+			stopKernel()
 			s.pushReportSync()
 			return nil
 
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
-			if s.cert.CertRenewed() {
-				nlog.Core().Info("certificate renewed, triggering hot-reload")
-				s.applyChanges(ctx, true, false)
-			}
 
 		case <-reportTicker.C:
 			s.pushReportAsync()
@@ -226,6 +235,9 @@ func (s *Service) Run(ctx context.Context) error {
 				nlog.Core().Debug("polling from API (ws not connected)")
 			}
 			s.pullViaAPIAsync(ctx)
+
+		case <-s.resyncTriggerCh:
+			s.pullViaAPIAsyncForce(ctx)
 
 		case result := <-s.pullResults:
 			s.applyPullResult(ctx, result)
@@ -289,7 +301,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
+	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, kernel.TLSCert{}); err != nil {
 		return err
 	}
 
@@ -322,10 +334,12 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	return nil
 }
 
-// applyRemoteOverrides updates service-level settings (log level, cert config)
-// from the panel's NodeConfig. Returns whether cert material changed and any
-// error encountered while applying the runtime cert configuration.
-func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) (bool, error) {
+// applyRemoteOverrides updates service-level settings (kernel log level) from
+// the panel's NodeConfig. Panel cert_config is intentionally ignored because
+// the maintained protocols (VLESS REALITY and Shadowsocks) do not use TLS
+// certificates; ignoring leftover cert_config prevents ACME/file cert errors
+// from disrupting startup or hot-reload.
+func (s *Service) applyRemoteOverrides(_ context.Context, nc *model.NodeSpec) (bool, error) {
 	if nc == nil {
 		return false, nil
 	}
@@ -335,70 +349,19 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 	if nc.KernelLogLevel != "" {
 		targetLogLevel = nc.KernelLogLevel
 	}
-	if targetLogLevel != "" && targetLogLevel != s.cfg.Kernel.LogLevel {
-		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", targetLogLevel)
+	if s.cfg != nil && targetLogLevel != "" && targetLogLevel != s.cfg.Kernel.LogLevel {
+		nlog.Core().Info("kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", targetLogLevel)
 		s.cfg.Kernel.LogLevel = targetLogLevel
 	}
 
-	// Certificate configuration from panel (panel-first: takes precedence over local config).
-	// If the panel previously supplied cert_config and later cleared it (e.g. switched
-	// cert_mode to "none"), restore the local baseline cert configuration so stale
-	// certs / ACME loops are torn down cleanly.
 	if nc.CertConfig != nil {
-		changed, err := s.applyNodeCert(ctx, nc.CertConfig)
-		if err != nil {
-			return false, err
+		mode := strings.ToLower(strings.TrimSpace(nc.CertConfig.CertMode))
+		if mode != "" && mode != "none" {
+			nlog.Core().Debug("ignoring panel cert_config: vless REALITY and shadowsocks do not use TLS certificates", "cert_mode", nc.CertConfig.CertMode)
 		}
-		s.panelCertActive = true
-		return changed, nil
-	}
-	if s.panelCertActive {
-		changed, err := s.applyNodeCert(ctx, &s.localCertCfg)
-		if err != nil {
-			return false, err
-		}
-		s.panelCertActive = false
-		return changed, nil
-	}
-
-	// Legacy fields (deprecated: prefer cert_config)
-	if nc.AutoTLS != s.cfg.Cert.AutoTLS {
-		nlog.Core().Info("cert: auto_tls policy changed (deprecated field)", "new", nc.AutoTLS)
-		s.cfg.Cert.AutoTLS = nc.AutoTLS
-	}
-	if nc.Domain != "" && nc.Domain != s.cfg.Cert.Domain {
-		s.cfg.Cert.Domain = nc.Domain
 	}
 
 	return false, nil
-}
-
-// applyNodeCert applies a runtime CertConfig to the cert manager.
-// Reports whether cert material changed and returns any reconfigure error so
-// callers can roll back config state and schedule retry instead of silently
-// running with stale/missing TLS material.
-func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) (bool, error) {
-	if newCfg == nil {
-		return false, nil
-	}
-	cfgCopy := *newCfg
-	cfgCopy.CertDir = s.cfg.Cert.CertDir
-
-	changed, err := s.cert.Reconfigure(ctx, cfgCopy)
-	if err != nil {
-		nlog.Core().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
-		return false, err
-	}
-	s.cfg.Cert = cfgCopy
-	if changed {
-		msg := fmt.Sprintf("cert: material updated, has_cert=%v", s.cert.HasCert())
-		if s.nodeLog != nil {
-			s.nodeLog.Info(msg)
-		} else {
-			nlog.Core().Info(msg)
-		}
-	}
-	return changed, nil
 }
 
 // startWSClient starts the push client goroutine if a client is configured.
@@ -445,16 +408,21 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 }
 
-func (s *Service) requestWSResync(ctx context.Context, reason string) {
-	if !s.wsResyncPending.CompareAndSwap(false, true) {
+func (s *Service) syncMailboxUsers(users []model.UserSpec) {
+	if s.machineMailbox == nil {
 		return
 	}
+	s.machineMailbox.SyncUsersBaseline(users)
+}
+
+func (s *Service) requestWSResync(ctx context.Context, reason string) {
 	if s.nodeLog != nil {
 		s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
 	} else {
 		nlog.Core().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
 	}
-	s.pullViaAPIAsync(ctx)
+	s.resetSourceETags()
+	s.pullViaAPIAsyncForce(ctx)
 }
 
 func (s *Service) wsMetrics() map[string]interface{} {
@@ -483,8 +451,9 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 			nlog.Core().Info("ws connected")
 		}
 		// After reconnect, proactively pull once to ensure we haven't missed
-		// any updates during the disconnection window.
-		s.pullViaAPIAsync(ctx)
+		// any updates during the disconnection window (bypassing pull backoff
+		// and queueing if a poll is already in-flight).
+		s.pullViaAPIAsyncForce(ctx)
 	} else {
 		s.metricsMu.Lock()
 		if s.wsDisconnectAt.IsZero() {
@@ -498,7 +467,7 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		}
 		// Clear global device state on disconnect
 		s.kernel.ClearGlobalDevices()
-		s.pullViaAPIAsync(ctx)
+		s.pullViaAPIAsyncForce(ctx)
 	}
 }
 
@@ -534,7 +503,7 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 		return
 	}
 	if s.source.SupportsPolling() {
-		s.pullViaAPIAsync(ctx)
+		s.pullViaAPIAsyncForce(ctx)
 	}
 
 	if pushClient != nil {
@@ -579,13 +548,12 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newConfigHash == s.lastConfigHash {
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, kernel.TLSCert{}); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
 		s.resetSourceETags()
-		certChanged, err := s.applyRemoteOverrides(ctx, event.Config)
-		if err != nil {
+		if _, err := s.applyRemoteOverrides(ctx, event.Config); err != nil {
 			nlog.Core().Warn("ws remote overrides failed, keeping previous config for retry", "error", err)
 			return
 		}
@@ -606,7 +574,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevHash
 			s.nodeLog = prevNodeLog
-			if certChanged && prevConfig != nil {
+			if prevConfig != nil {
 				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
 			}
 			s.resetSourceETags()
@@ -650,24 +618,52 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 // pullViaAPIAsync fetches config/users from the panel API in a background
 // goroutine and sends the result to pullResults for the main goroutine to apply.
 func (s *Service) pullViaAPIAsync(ctx context.Context) {
-	if !s.source.SupportsPolling() {
+	s.pullViaAPIAsyncWithOptions(ctx, false)
+}
+
+// pullViaAPIAsyncForce schedules a high-priority REST reconciliation (used on
+// WS connect/disconnect/drop). It bypasses pullBackoff and queues a follow-up
+// pull if another poll is already in-flight so reconciliation is never dropped.
+func (s *Service) pullViaAPIAsyncForce(ctx context.Context) {
+	s.pullViaAPIAsyncWithOptions(ctx, true)
+}
+
+func (s *Service) pullViaAPIAsyncWithOptions(ctx context.Context, force bool) {
+	if s.source == nil || !s.source.SupportsPolling() {
 		return
 	}
-	if !s.pullActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("pull already in progress, skipping")
-		return
-	}
-	if s.pullBackoff.shouldSkip() {
+	if !force && s.pullBackoff.shouldSkip() {
 		nlog.Core().Debug("skipping pull due to backoff")
-		s.pullActive.Store(false)
+		return
+	}
+
+	for !s.pullActive.CompareAndSwap(false, true) {
+		if !force {
+			nlog.Core().Debug("pull already in progress, skipping")
+			return
+		}
+		s.resyncQueued.Store(true)
+		// Double-check in case the in-flight pull finished right before we set
+		// resyncQueued so the trigger is never lost across the Store/Load boundary.
+		if !s.pullActive.Load() && s.resyncQueued.Swap(false) {
+			continue
+		}
 		return
 	}
 
 	currentConfigHash := s.lastConfigHash
-	certChanged := s.cert.CertRenewed()
 
 	go func() {
-		defer s.pullActive.Store(false)
+		defer func() {
+			s.pullActive.Store(false)
+			if s.resyncQueued.Swap(false) && s.resyncTriggerCh != nil {
+				select {
+				case s.resyncTriggerCh <- struct{}{}:
+				default:
+				}
+			}
+		}()
+
 		snapshot, err := s.source.Poll(ctx)
 		if err != nil {
 			nlog.Core().Error("poll control plane failed", "error", err)
@@ -676,11 +672,14 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{
+			pushInterval: snapshot.PushInterval,
+			pullInterval: snapshot.PullInterval,
+		}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
-			if result.configHash == currentConfigHash && !certChanged {
+			if result.configHash == currentConfigHash {
 				result.config = nil
 			}
 		}
@@ -696,41 +695,78 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}()
 }
 
-// applyPullResult processes the result of an async pullViaAPI on the main goroutine.
-func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
-	s.wsResyncPending.Store(false)
-	configChanged := false
+// updateIntervals dynamically resets reportTicker / pullTicker when the panel
+// updates base_config intervals (unless explicitly pinned in local config.yml).
+func (s *Service) updateIntervals(pushSec, pullSec int) {
+	localPushPinned := s.cfg != nil && s.cfg.Node.PushInterval > 0
+	localPullPinned := s.cfg != nil && s.cfg.Node.PullInterval > 0
 
-	if result.certChanged {
-		nlog.Core().Info("certificate renewed, kernel restart needed")
-		configChanged = true
+	if !localPushPinned && pushSec > 0 {
+		effPush := pushSec
+		if effPush < 5 {
+			effPush = 5
+		}
+		curPush := s.pushInterval
+		if curPush < 5 {
+			curPush = 5
+		}
+		if effPush != curPush {
+			s.pushInterval = effPush
+			if s.reportTicker != nil {
+				s.reportTicker.Reset(time.Duration(effPush) * time.Second)
+				nlog.Core().Info("push interval updated", "old_sec", curPush, "new_sec", effPush)
+			}
+		}
 	}
 
+	if !localPullPinned && pullSec > 0 {
+		effPull := pullSec
+		if effPull < 5 {
+			effPull = 5
+		}
+		curPull := s.pullInterval
+		if curPull < 5 {
+			curPull = 5
+		}
+		if effPull != curPull {
+			s.pullInterval = effPull
+			if s.pullTicker != nil {
+				s.pullTicker.Reset(time.Duration(effPull) * time.Second)
+				nlog.Core().Info("pull interval updated", "old_sec", curPull, "new_sec", effPull)
+			}
+		}
+	}
+}
+
+// applyPullResult processes the result of an async pullViaAPI on the main goroutine.
+func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
+	s.updateIntervals(result.pushInterval, result.pullInterval)
+
+	configChanged := false
+
 	var (
-		prevConfig          *model.NodeSpec
-		prevHash            string
-		prevNodeLog         *nlog.NodeLog
-		configSet           bool
-		overrideCertChanged bool
+		prevConfig  *model.NodeSpec
+		prevHash    string
+		prevNodeLog *nlog.NodeLog
+		configSet   bool
 	)
 
-	if result.config != nil && result.configHash == s.lastConfigHash && !result.certChanged {
+	if result.config != nil && result.configHash == s.lastConfigHash {
 		result.config = nil
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, kernel.TLSCert{}); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			s.resetSourceETags()
 			result.config = nil
-		} else if certChanged, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
+		} else if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
 			nlog.Core().Warn("poll remote overrides failed, keeping previous config for retry", "error", err)
 			s.resetSourceETags()
 			result.config = nil
 		} else {
 			configChanged = true
 			configSet = true
-			overrideCertChanged = certChanged
 			// Update node logger whenever protocol or port changes.
 			prevNodeLog = s.nodeLog
 			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
@@ -745,27 +781,57 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
+	var (
+		usersChanged bool
+		prevUsers    []model.UserSpec
+		prevUserHash string
+	)
 	if result.users != nil {
-		usersChanged := result.userHash != s.lastUserHash
+		usersChanged = result.userHash != s.lastUserHash
 
 		if usersChanged && !configChanged {
-			s.applyUserUpdate(ctx, result.users, result.userHash)
+			if s.applyUserUpdate(ctx, result.users, result.userHash) {
+				s.syncMailboxUsers(result.users)
+			} else {
+				s.resetSourceETags()
+			}
 		} else if usersChanged {
-			s.updateUserState(result.users)
+			prevUsers, prevUserHash = s.prepareUserState(result.users)
+		} else if !configChanged {
+			// Keep Machine mode NodeMailbox baseline authoritative even when
+			// userHash already matches s.lastUserHash.
+			s.syncMailboxUsers(result.users)
 		}
 	}
 
 	if configChanged {
-		if !s.applyChanges(ctx, true, false) && configSet {
-			s.metricsMu.Lock()
-			s.lastConfig = prevConfig
-			s.metricsMu.Unlock()
-			s.lastConfigHash = prevHash
-			s.nodeLog = prevNodeLog
-			if overrideCertChanged && prevConfig != nil {
-				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
+		if s.applyChanges(ctx, true, false) {
+			if result.users != nil {
+				s.syncMailboxUsers(result.users)
 			}
-			s.resetSourceETags()
+		} else {
+			if configSet {
+				s.metricsMu.Lock()
+				s.lastConfig = prevConfig
+				s.metricsMu.Unlock()
+				s.lastConfigHash = prevHash
+				s.nodeLog = prevNodeLog
+				if prevConfig != nil {
+					_, _ = s.applyRemoteOverrides(ctx, prevConfig)
+				}
+				s.resetSourceETags()
+			}
+			if usersChanged {
+				// Restore pre-poll user state first and apply the new user set
+				// to the still-running kernel so user/UUID changes (especially
+				// subscription resets) are never silently lost on config reload failure.
+				s.restoreUserState(prevUsers, prevUserHash)
+				if s.applyUserUpdate(ctx, result.users, result.userHash) {
+					s.syncMailboxUsers(result.users)
+				} else {
+					s.resetSourceETags()
+				}
+			}
 		}
 	}
 }
@@ -814,7 +880,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
+	if err := s.kernel.Start(nc, users, kernel.TLSCert{}); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
 	}
@@ -849,8 +915,9 @@ func (s *Service) ensureRunning() bool {
 // ─── User update entry points ───────────────────────────────────────────────
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
-// Called from WS sync.users and REST polling.
-func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
+// Called from WS sync.users and REST polling. Returns true if the new user
+// state was committed (or no kernel start is needed yet), false if rolled back.
+func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) bool {
 	if len(users) == 0 {
 		s.updateUserState(users)
 		if newHash != "" {
@@ -863,7 +930,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		if s.nodeLog != nil {
 			s.nodeLog.Info("users cleared, kernel stopped")
 		}
-		return
+		return true
 	}
 
 	if !s.kernel.IsRunning() {
@@ -874,9 +941,10 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		if s.lastConfig != nil {
 			if !s.startKernel(s.lastConfig, users) {
 				s.restoreUserState(prevUsers, prevHash)
+				return false
 			}
 		}
-		return
+		return true
 	}
 
 	prevUsers, prevHash := s.prepareUserState(users)
@@ -885,8 +953,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
 		if !s.startKernel(s.lastConfig, users) {
 			s.restoreUserState(prevUsers, prevHash)
+			return false
 		}
-		return
+		return true
 	}
 	if newHash != "" {
 		s.lastUserHash = newHash
@@ -894,6 +963,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
 	}
+	return true
 }
 
 // applyUserDelta applies an incremental user change (add or remove) directly
@@ -1031,7 +1101,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	// If config changed, delegate to kernel.Reload.
 	if configChanged && s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
+		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, kernel.TLSCert{}); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 			return s.startKernel(s.lastConfig, s.lastUsers)
 		}
@@ -1109,9 +1179,10 @@ func (s *Service) pushReportAsync() {
 	}()
 }
 
-// pushReportSync is used only during shutdown to ensure final data is sent.
+// pushReportSync is used only during shutdown to send final data with a
+// bounded timeout so a slow/unreachable panel never blocks node teardown.
 func (s *Service) pushReportSync() {
-	if !s.sink.SupportsReporting() {
+	if s.sink == nil || !s.sink.SupportsReporting() {
 		return
 	}
 	traffic := s.tracker.FlushTraffic()
@@ -1121,8 +1192,31 @@ func (s *Service) pushReportSync() {
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-		nlog.Core().Warn("failed to push final report", "error", err)
+	payload := controlplane.ReportPayload{
+		Traffic: traffic,
+		Alive:   aliveIPs,
+		Online:  online,
+		CPU:     status.CPU,
+		Mem:     [2]uint64{status.MemTotal, status.MemUsed},
+		Swap:    [2]uint64{status.SwapTotal, status.SwapUsed},
+		Disk:    [2]uint64{status.DiskTotal, status.DiskUsed},
+		Metrics: metrics,
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.sink.Report(payload)
+	}()
+
+	timer := time.NewTimer(finalReportTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			nlog.Core().Warn("failed to push final report", "error", err)
+		}
+	case <-timer.C:
+		nlog.Core().Warn("final report timed out, continuing shutdown", "timeout", finalReportTimeout)
 	}
 }
 
@@ -1265,12 +1359,9 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 		return fmt.Errorf("node spec is nil")
 	}
 	if !containsString(kcfgSupported, spec.Protocol) {
-		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
+		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfgKernelType(cfg))
 	}
 	if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
-		return err
-	}
-	if err := validateRuntimeCertConfig(spec); err != nil {
 		return err
 	}
 	return nil
@@ -1284,31 +1375,42 @@ func validateTLSRequirements(spec *model.NodeSpec, _ kernel.TLSCert, kernelType 
 		}
 		return validateRealityRequirements(spec, kernelType)
 	case "shadowsocks":
-		return nil
+		return validateShadowsocksRequirements(spec)
 	default:
 		return fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", spec.Protocol)
 	}
 }
 
-func validateRuntimeCertConfig(spec *model.NodeSpec) error {
-	if spec == nil || spec.CertConfig == nil {
+func validateShadowsocksRequirements(spec *model.NodeSpec) error {
+	cipher := strings.ToLower(strings.TrimSpace(spec.Cipher))
+	if cipher == "" {
+		return fmt.Errorf("shadowsocks requires cipher")
+	}
+	switch cipher {
+	case "2022-blake3-chacha20-poly1305":
+		return fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", spec.Cipher)
+	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
+		if strings.TrimSpace(spec.ServerKey) == "" {
+			return fmt.Errorf("shadowsocks %s requires server_key", cipher)
+		}
 		return nil
-	}
-	mode := strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
-	if mode != "dns" {
+	case "aes-128-gcm", "aead_aes_128_gcm",
+		"aes-256-gcm", "aead_aes_256_gcm",
+		"chacha20-ietf-poly1305", "chacha20-poly1305", "aead_chacha20_poly1305",
+		"xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
 		return nil
+	default:
+		return fmt.Errorf("unsupported shadowsocks cipher %q", spec.Cipher)
 	}
-	provider := strings.TrimSpace(spec.CertConfig.DNSProvider)
-	if provider == "" {
-		return fmt.Errorf("dns cert mode requires cert_config.dns_provider")
-	}
-	if _, ok := dnsproviders.Get(provider); !ok {
-		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: %s)", provider, strings.Join(dnsproviders.CanonicalNames(), ", "))
-	}
-	return nil
 }
 
 func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
+	network := strings.ToLower(strings.TrimSpace(spec.Network))
+	switch network {
+	case "", "tcp", "raw", "xhttp", "splithttp", "grpc":
+	default:
+		return fmt.Errorf("reality tls only supports tcp/raw, xhttp/splithttp, or grpc transport (got %q)", spec.Network)
+	}
 	if spec.TLSSettings == nil {
 		return fmt.Errorf("reality tls requires tls_settings")
 	}
@@ -1320,10 +1422,37 @@ func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
 	if privateKey == "" {
 		return fmt.Errorf("reality tls requires tls_settings.private_key")
 	}
-	if serverName == "" && !hasServerNames && dest == "" && target == "" {
-		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
+	if serverName == "" && !hasServerNames {
+		if dest == "" && target == "" {
+			return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
+		}
+		if extractRealityHost(target) == "" && extractRealityHost(dest) == "" {
+			return fmt.Errorf("reality tls requires tls_settings.server_name or a hostname in tls_settings.dest")
+		}
 	}
 	return nil
+}
+
+func extractRealityHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "@") {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		return strings.TrimSpace(host)
+	}
+	// Bare numeric port (e.g. "443") has no hostname.
+	allDigits := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return ""
+	}
+	return s
 }
 
 func hasNonEmptyStringSlice(v any) bool {

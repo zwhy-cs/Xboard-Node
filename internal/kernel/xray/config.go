@@ -61,6 +61,11 @@ func enforceFreedomIPv4(outbounds []M) {
 }
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	cfg, _ := buildConfigValidated(kcfg, nc, users, tc)
+	return cfg
+}
+
+func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, error) {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -130,13 +135,14 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		"routing":   routingCfg,
 	}
 
-	inbound := buildInbound(nc, users, tc)
+	inbound, inboundErr := buildInbound(nc, users, tc)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
 	} else {
-		nlog.Core().Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",
+		nlog.Core().Warn("xray: unsupported or invalid inbound configuration — node will not accept connections",
 			"protocol", nc.Protocol,
 			"tls", nc.TLS,
+			"error", inboundErr,
 			"supported", "vless (reality), shadowsocks")
 	}
 
@@ -158,7 +164,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	if obs, ok := cfg["outbounds"].([]M); ok {
 		enforceFreedomIPv4(obs)
 	}
-	return cfg
+	return cfg, inboundErr
 }
 
 func routingHasRules(routingRaw interface{}) bool {
@@ -306,7 +312,10 @@ func xrayLogLevel(level string) string {
 	}
 }
 
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) M {
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) (M, error) {
+	if nc == nil {
+		return nil, fmt.Errorf("xray: node config is nil")
+	}
 	listenAddr := "::"
 	if nc.ListenIP != "" {
 		listenAddr = nc.ListenIP
@@ -318,17 +327,17 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) 
 		"protocol": nc.Protocol,
 	}
 
-	switch nc.Protocol {
+	switch strings.ToLower(strings.TrimSpace(nc.Protocol)) {
 	case "vless":
 		if nc.TLS != 2 {
 			nlog.Core().Warn("xray: vless inbound only supports REALITY (tls=2)", "tls", nc.TLS)
-			return nil
+			return nil, fmt.Errorf("xray: vless inbound only supports REALITY (tls=2), got tls=%d", nc.TLS)
 		}
 		return buildVLESSReality(base, nc, users)
 	case "shadowsocks":
 		return buildShadowsocks(base, nc, users)
 	default:
-		return nil
+		return nil, fmt.Errorf("xray: unsupported protocol %q (only vless REALITY and shadowsocks)", nc.Protocol)
 	}
 }
 
@@ -338,7 +347,7 @@ func userEmail(userID int) string {
 	return fmt.Sprintf("user@%d", userID)
 }
 
-func buildVLESSReality(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+func buildVLESSReality(base M, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	clients := make([]M, 0, len(users))
 	for _, u := range users {
 		client := M{
@@ -359,8 +368,10 @@ func buildVLESSReality(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 		"decryption": decryption,
 	}
 
-	applyRealityStreamSettings(base, nc)
-	return base
+	if err := applyRealityStreamSettings(base, nc); err != nil {
+		return nil, err
+	}
+	return base, nil
 }
 
 type ss2022Config struct {
@@ -368,17 +379,23 @@ type ss2022Config struct {
 	size   int
 }
 
+// ss2022Methods lists Shadowsocks 2022 ciphers that support multi-user mode in
+// upstream xray-core v26.11+. Note: 2022-blake3-chacha20-poly1305 does NOT
+// support multi-user mode in xray-core and is explicitly rejected.
 var ss2022Methods = map[string]ss2022Config{
-	"2022-blake3-aes-128-gcm":       {"2022-blake3-aes-128-gcm", 16},
-	"2022-blake3-aes-256-gcm":       {"2022-blake3-aes-256-gcm", 32},
-	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
+	"2022-blake3-aes-128-gcm": {"2022-blake3-aes-128-gcm", 16},
+	"2022-blake3-aes-256-gcm": {"2022-blake3-aes-256-gcm", 32},
+}
+
+func normalizeShadowsocksCipher(cipher string) string {
+	return strings.ToLower(strings.TrimSpace(cipher))
 }
 
 // ss2022UserKey derives the fixed-length base64 user key matching Xboard's
 // Helper::uuidToBase64($uuid, $size). Used by both initial config generation
 // and hitless UserManager additions.
 func ss2022UserKey(cipher, userUUID string) (string, bool) {
-	cfg, ok := ss2022Methods[cipher]
+	cfg, ok := ss2022Methods[normalizeShadowsocksCipher(cipher)]
 	if !ok {
 		return "", false
 	}
@@ -387,46 +404,58 @@ func ss2022UserKey(cipher, userUUID string) (string, bool) {
 	return base64.StdEncoding.EncodeToString(rawBuf), true
 }
 
-func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	if nc.Plugin != "" {
 		nlog.Core().Warn("xray: shadowsocks inbound does not support external plugin, ignoring", "plugin", nc.Plugin)
 	}
 
-	_, isSS2022 := ss2022Methods[nc.Cipher]
+	cipher := normalizeShadowsocksCipher(nc.Cipher)
+	if cipher == "" {
+		return nil, fmt.Errorf("xray: shadowsocks cipher is required")
+	}
+	if cipher == "2022-blake3-chacha20-poly1305" {
+		return nil, fmt.Errorf("xray: shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", nc.Cipher)
+	}
+
+	_, isSS2022 := ss2022Methods[cipher]
 	clients := make([]M, 0, len(users))
 
 	if isSS2022 {
-		if nc.Cipher == "2022-blake3-chacha20-poly1305" {
-			nlog.Core().Warn("xray: 2022-blake3-chacha20-poly1305 does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm")
+		serverKey := strings.TrimSpace(nc.ServerKey)
+		if serverKey == "" {
+			return nil, fmt.Errorf("xray: shadowsocks 2022 cipher %q requires non-empty server_key", cipher)
 		}
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		for i := range users {
 			u := &users[i]
-			key, _ := ss2022UserKey(nc.Cipher, u.UUID)
+			key, _ := ss2022UserKey(cipher, u.UUID)
 			clients = append(clients, M{
 				"password": key,
 				"email":    userEmail(u.ID),
 			})
 		}
 		base["settings"] = M{
-			"method":   nc.Cipher,
-			"password": nc.ServerKey,
+			"method":   cipher,
+			"password": serverKey,
 			"clients":  clients,
 			"network":  "tcp,udp",
 		}
 	} else {
-		// Traditional ciphers: multi-user via clients array.
+		if _, err := parseCipherType(cipher); err != nil {
+			return nil, fmt.Errorf("xray: %w", err)
+		}
+		// Traditional AEAD ciphers: multi-user via clients array.
 		// Each entry must carry its own "method" field for Xray to parse correctly.
 		for i := range users {
 			u := &users[i]
 			clients = append(clients, M{
-				"method":   nc.Cipher,
+				"method":   cipher,
 				"password": u.UUID,
 				"email":    userEmail(u.ID),
 			})
 		}
 		base["settings"] = M{
-			"method":  nc.Cipher,
+			"method":  cipher,
 			"clients": clients,
 			"network": "tcp,udp",
 		}
@@ -437,7 +466,7 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 		setAcceptProxyProtocol(ss)
 		base["streamSettings"] = ss
 	}
-	return base
+	return base, nil
 }
 
 // preserveSockopt clones any existing streamSettings.sockopt entries into a
@@ -465,83 +494,30 @@ func setAcceptProxyProtocol(ss M) {
 	sockopt["acceptProxyProtocol"] = true
 }
 
-func applyRealityStreamSettings(base M, nc *model.NodeSpec) {
+func applyRealityStreamSettings(base M, nc *model.NodeSpec) error {
 	ss := preserveSockopt(base)
 
-	// Network / transport
+	// Network / transport: upstream xray-core v26.11+ REALITY only supports
+	// RAW/TCP, XHTTP (splithttp), and gRPC.
 	network := strings.ToLower(strings.TrimSpace(nc.Network))
 	if network == "" || network == "raw" {
 		network = "tcp"
 	}
-	ss["network"] = network
 
 	switch network {
-	case "ws", "websocket":
-		ss["network"] = "ws"
-		wsSettings := M{}
+	case "tcp":
+		ss["network"] = "tcp"
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok && v != "" {
-				wsSettings["path"] = v
-			}
-			headers := M{}
-			if v, ok := nc.NetworkSettings["headers"]; ok {
-				if headersMap, ok := v.(map[string]interface{}); ok {
-					for k, val := range headersMap {
-						headers[k] = val
+			if hdr, ok := nc.NetworkSettings["header"]; ok {
+				if hdrMap, ok := hdr.(map[string]interface{}); ok && len(hdrMap) > 0 {
+					cloned := deepCloneMap(hdrMap)
+					sanitizeEmptyArrays(cloned)
+					if len(cloned) > 0 {
+						ss["tcpSettings"] = M{"header": cloned}
 					}
 				}
 			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
-				if hostStr, ok := v.(string); ok && hostStr != "" {
-					wsSettings["host"] = hostStr
-					headers["Host"] = hostStr
-				}
-			}
-			if len(headers) > 0 {
-				wsSettings["headers"] = headers
-			}
 		}
-		ss["wsSettings"] = wsSettings
-
-	case "grpc":
-		grpcSettings := M{}
-		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["serviceName"]; ok && v != "" {
-				grpcSettings["serviceName"] = v
-			} else if v, ok := nc.NetworkSettings["service_name"]; ok && v != "" {
-				grpcSettings["serviceName"] = v
-			}
-			if v, ok := nc.NetworkSettings["authority"]; ok && v != "" {
-				grpcSettings["authority"] = v
-			}
-			if v, ok := nc.NetworkSettings["multiMode"]; ok {
-				grpcSettings["multiMode"] = v
-			}
-			if v, ok := nc.NetworkSettings["idle_timeout"]; ok {
-				grpcSettings["idle_timeout"] = v
-			}
-			if v, ok := nc.NetworkSettings["health_check_timeout"]; ok {
-				grpcSettings["health_check_timeout"] = v
-			}
-		}
-		ss["grpcSettings"] = grpcSettings
-
-	case "httpupgrade":
-		huSettings := M{}
-		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["path"]; ok && v != "" {
-				huSettings["path"] = v
-			}
-			if v, ok := nc.NetworkSettings["host"]; ok && v != "" {
-				huSettings["host"] = v
-			}
-			if v, ok := nc.NetworkSettings["headers"]; ok {
-				if headersMap, ok := v.(map[string]interface{}); ok && len(headersMap) > 0 {
-					huSettings["headers"] = headersMap
-				}
-			}
-		}
-		ss["httpupgradeSettings"] = huSettings
 
 	case "xhttp", "splithttp":
 		ss["network"] = "xhttp"
@@ -571,33 +547,33 @@ func applyRealityStreamSettings(base M, nc *model.NodeSpec) {
 		}
 		ss["xhttpSettings"] = xhttpSettings
 
-	case "kcp", "mkcp":
-		ss["network"] = "kcp"
-		kcpSettings := M{}
+	case "grpc":
+		ss["network"] = "grpc"
+		grpcSettings := M{}
 		if nc.NetworkSettings != nil {
-			for _, key := range []string{"mtu", "tti", "uplinkCapacity", "downlinkCapacity", "congestion", "readBufferSize", "writeBufferSize"} {
-				if v, ok := nc.NetworkSettings[key]; ok {
-					kcpSettings[key] = v
-				}
+			if v, ok := nc.NetworkSettings["serviceName"]; ok && v != "" {
+				grpcSettings["serviceName"] = v
+			} else if v, ok := nc.NetworkSettings["service_name"]; ok && v != "" {
+				grpcSettings["serviceName"] = v
+			}
+			if v, ok := nc.NetworkSettings["authority"]; ok && v != "" {
+				grpcSettings["authority"] = v
+			}
+			if v, ok := nc.NetworkSettings["multiMode"]; ok {
+				grpcSettings["multiMode"] = v
+			}
+			if v, ok := nc.NetworkSettings["idle_timeout"]; ok {
+				grpcSettings["idle_timeout"] = v
+			}
+			if v, ok := nc.NetworkSettings["health_check_timeout"]; ok {
+				grpcSettings["health_check_timeout"] = v
 			}
 		}
-		ss["kcpSettings"] = kcpSettings
+		ss["grpcSettings"] = grpcSettings
 
-	case "h2", "h3", "http", "quic":
-		nlog.Core().Warn("xray: transport removed in upstream xray-core; migrate node to xhttp/ws/grpc/httpupgrade", "network", network)
-
-	case "tcp":
-		if nc.NetworkSettings != nil {
-			if hdr, ok := nc.NetworkSettings["header"]; ok {
-				if hdrMap, ok := hdr.(map[string]interface{}); ok && len(hdrMap) > 0 {
-					cloned := deepCloneMap(hdrMap)
-					sanitizeEmptyArrays(cloned)
-					if len(cloned) > 0 {
-						ss["tcpSettings"] = M{"header": cloned}
-					}
-				}
-			}
-		}
+	default:
+		nlog.Core().Warn("xray: transport unsupported by REALITY; use tcp/raw, xhttp, or grpc", "network", network)
+		return fmt.Errorf("xray: REALITY transport %q is not supported (only tcp/raw, xhttp, grpc)", network)
 	}
 
 	// REALITY security
@@ -610,12 +586,14 @@ func applyRealityStreamSettings(base M, nc *model.NodeSpec) {
 	}
 
 	base["streamSettings"] = ss
+	return nil
 }
 
 func buildRealitySettings(nc *model.NodeSpec) M {
 	reality := M{"show": false}
 
 	if nc.TLSSettings == nil {
+		reality["shortIds"] = []string{""}
 		return reality
 	}
 
@@ -625,34 +603,22 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		}
 	}
 
-	// Short IDs: support string, comma-separated string, []string, []any.
-	// Empty string "" is a valid shortId in Xray (allows clients without shortId).
-	if sid, ok := nc.TLSSettings["short_id"]; ok && sid != nil {
-		switch v := sid.(type) {
-		case string:
-			if strings.Contains(v, ",") {
-				parts := strings.Split(v, ",")
-				ids := make([]string, 0, len(parts))
-				for _, p := range parts {
-					ids = append(ids, strings.TrimSpace(p))
-				}
-				reality["shortIds"] = ids
-			} else {
-				reality["shortIds"] = []string{strings.TrimSpace(v)}
-			}
-		case []string:
-			reality["shortIds"] = copyStrings(v)
-		case []interface{}:
-			ids := make([]string, 0, len(v))
-			for _, item := range v {
-				ids = append(ids, strings.TrimSpace(fmt.Sprintf("%v", item)))
-			}
-			reality["shortIds"] = ids
+	// Short IDs: support both short_ids (plural) and short_id (singular) across
+	// string, comma-separated string, []string, and []any. Empty [] (e.g. PHP [])
+	// falls back to []string{""} because xray-core rejects empty shortIds.
+	var shortIDs []string
+	if sid, ok := nc.TLSSettings["short_ids"]; ok && sid != nil {
+		shortIDs = parseShortIDs(sid)
+	}
+	if len(shortIDs) == 0 {
+		if sid, ok := nc.TLSSettings["short_id"]; ok && sid != nil {
+			shortIDs = parseShortIDs(sid)
 		}
 	}
-	if _, ok := reality["shortIds"]; !ok {
-		reality["shortIds"] = []string{""}
+	if len(shortIDs) == 0 {
+		shortIDs = []string{""}
 	}
+	reality["shortIds"] = shortIDs
 
 	serverPort := parsePortString(nc.TLSSettings["server_port"])
 	if serverPort == "" {
@@ -668,9 +634,6 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 			serverNames = parseStringSlice(sn)
 		}
 	}
-	if len(serverNames) > 0 {
-		reality["serverNames"] = serverNames
-	}
 
 	// Target / Dest: prefer explicit target or dest; otherwise combine server_name + server_port.
 	dest := ""
@@ -685,20 +648,96 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	if dest == "" && len(serverNames) > 0 {
 		dest = serverNames[0]
 	}
+	// If dest/target is set without explicit server_name/server_names, derive
+	// serverNames from the host part so xray-core never fails with empty serverNames.
+	if len(serverNames) == 0 && dest != "" {
+		if derived := extractHostForServerName(dest); derived != "" {
+			serverNames = []string{derived}
+		}
+	}
+	if len(serverNames) > 0 {
+		reality["serverNames"] = serverNames
+	}
 	if dest != "" {
-		if _, _, err := net.SplitHostPort(dest); err != nil {
-			dest = net.JoinHostPort(dest, serverPort)
+		if !strings.HasPrefix(dest, "/") && !strings.HasPrefix(dest, "@") {
+			if _, _, err := net.SplitHostPort(dest); err != nil {
+				dest = net.JoinHostPort(dest, serverPort)
+			}
 		}
 		reality["dest"] = dest
 	}
 
 	if xverRaw, ok := nc.TLSSettings["xver"]; ok && xverRaw != nil {
-		if xver, err := strconv.Atoi(strings.TrimSpace(fmt.Sprintf("%v", xverRaw))); err == nil && xver > 0 {
+		if xver, err := strconv.Atoi(strings.TrimSpace(fmt.Sprintf("%v", xverRaw))); err == nil && xver > 0 && xver <= 2 {
 			reality["xver"] = xver
 		}
 	}
 
 	return reality
+}
+
+// parseShortIDs parses REALITY short IDs, preserving empty string "" as a valid
+// shortId while returning nil for empty slices (e.g. PHP []) so callers fall back
+// to []string{""}.
+func parseShortIDs(v any) []string {
+	switch val := v.(type) {
+	case string:
+		if strings.Contains(val, ",") {
+			parts := strings.Split(val, ",")
+			ids := make([]string, 0, len(parts))
+			for _, p := range parts {
+				ids = append(ids, strings.TrimSpace(p))
+			}
+			return ids
+		}
+		return []string{strings.TrimSpace(val)}
+	case []string:
+		if len(val) == 0 {
+			return nil
+		}
+		ids := make([]string, 0, len(val))
+		for _, item := range val {
+			ids = append(ids, strings.TrimSpace(item))
+		}
+		return ids
+	case []interface{}:
+		if len(val) == 0 {
+			return nil
+		}
+		ids := make([]string, 0, len(val))
+		for _, item := range val {
+			if item == nil {
+				ids = append(ids, "")
+				continue
+			}
+			ids = append(ids, strings.TrimSpace(fmt.Sprintf("%v", item)))
+		}
+		return ids
+	default:
+		return nil
+	}
+}
+
+// extractHostForServerName extracts the host portion from a REALITY dest/target
+// value (handling host:port, [ipv6]:port, and bare host, while ignoring unix
+// sockets and bare port numbers).
+func extractHostForServerName(dest string) string {
+	dest = strings.TrimSpace(dest)
+	if dest == "" || strings.HasPrefix(dest, "/") || strings.HasPrefix(dest, "@") {
+		return ""
+	}
+	host := dest
+	if h, _, err := net.SplitHostPort(dest); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return ""
+	}
+	if _, err := strconv.Atoi(host); err == nil {
+		return ""
+	}
+	return host
 }
 
 func parsePortString(v any) string {

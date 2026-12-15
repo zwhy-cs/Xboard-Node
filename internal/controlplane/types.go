@@ -44,8 +44,10 @@ type Bootstrap struct {
 }
 
 type Snapshot struct {
-	Config *model.NodeSpec
-	Users  []model.UserSpec
+	Config       *model.NodeSpec
+	Users        []model.UserSpec
+	PushInterval int
+	PullInterval int
 }
 
 type ReportPayload struct {

@@ -81,4 +81,69 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
+	t.Run("reality transport enforcement", func(t *testing.T) {
+		for _, allowed := range []string{"", "tcp", "raw", "xhttp", "splithttp", "grpc"} {
+			_, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+				Protocol:   "vless",
+				ServerPort: 443,
+				TLS:        2,
+				Network:    allowed,
+			}, config.KernelConfig{Type: "xray"})
+			if err != nil {
+				t.Fatalf("expected REALITY transport %q to be allowed, got: %v", allowed, err)
+			}
+		}
+		for _, rejected := range []string{"ws", "websocket", "httpupgrade", "kcp", "mkcp", "h2", "http", "quic"} {
+			_, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+				Protocol:   "vless",
+				ServerPort: 443,
+				TLS:        2,
+				Network:    rejected,
+			}, config.KernelConfig{Type: "xray"})
+			if err == nil {
+				t.Fatalf("expected REALITY transport %q to be rejected", rejected)
+			}
+		}
+	})
+
+	t.Run("shadowsocks cipher validation and normalization", func(t *testing.T) {
+		if _, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     " 2022-BLAKE3-AES-128-GCM ",
+			ServerKey:  "MDEyMzQ1Njc4OWFiY2RlZg==",
+		}, config.KernelConfig{Type: "xray"}); err != nil {
+			t.Fatalf("expected normalized SS2022 cipher to pass, got: %v", err)
+		}
+		if _, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "AES-256-GCM",
+		}, config.KernelConfig{Type: "xray"}); err != nil {
+			t.Fatalf("expected normalized AEAD cipher to pass, got: %v", err)
+		}
+		if _, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "2022-blake3-chacha20-poly1305",
+			ServerKey:  "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		}, config.KernelConfig{Type: "xray"}); err == nil {
+			t.Fatal("expected 2022-blake3-chacha20-poly1305 to be rejected")
+		}
+		if _, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "2022-blake3-aes-128-gcm",
+		}, config.KernelConfig{Type: "xray"}); err == nil {
+			t.Fatal("expected SS2022 without server_key to be rejected")
+		}
+		if _, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "aes-128-cfb",
+		}, config.KernelConfig{Type: "xray"}); err == nil {
+			t.Fatal("expected unsupported cipher aes-128-cfb to be rejected")
+		}
+	})
 }

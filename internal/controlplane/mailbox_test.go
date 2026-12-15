@@ -162,3 +162,50 @@ func TestNodeMailboxDeltaFailedApplyNotifies(t *testing.T) {
 		t.Fatal("expected NeedsReconcile for invalid delta action")
 	}
 }
+
+func TestNodeMailboxSyncUsersBaselinePreventsStaleUUIDResurrection(t *testing.T) {
+	mb := NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{
+		{ID: 1, UUID: "old-uuid-1"},
+		{ID: 2, UUID: "uuid-2"},
+	}, nil)
+	mb.MarkReady()
+
+	// Drain MarkReady notify
+	select {
+	case <-mb.NotifyCh():
+	default:
+	}
+
+	// Simulate REST poll observing subscription reset for user 1 (old-uuid-1 -> new-uuid-1).
+	mb.SyncUsersBaseline([]model.UserSpec{
+		{ID: 1, UUID: "new-uuid-1"},
+		{ID: 2, UUID: "uuid-2"},
+	})
+
+	// Subsequent WS delta for an unrelated user must apply on top of the synced baseline,
+	// never resurrecting old-uuid-1.
+	mb.Apply(Event{
+		Type:        EventSyncUserDelta,
+		DeltaAction: "add",
+		DeltaUsers:  []model.UserSpec{{ID: 3, UUID: "uuid-3"}},
+	})
+
+	state := mb.DrainIfReady()
+	if state.NeedsReconcile {
+		t.Fatal("expected incremental apply after SyncUsersBaseline")
+	}
+	if !state.HasUsers || len(state.Users) != 3 {
+		t.Fatalf("expected 3 users, got %+v", state.Users)
+	}
+	byID := make(map[int]string, len(state.Users))
+	for _, u := range state.Users {
+		byID[u.ID] = u.UUID
+	}
+	if byID[1] != "new-uuid-1" {
+		t.Fatalf("user 1 UUID = %q, want new-uuid-1 (old UUID must not be resurrected)", byID[1])
+	}
+	if byID[3] != "uuid-3" {
+		t.Fatalf("user 3 UUID = %q, want uuid-3", byID[3])
+	}
+}

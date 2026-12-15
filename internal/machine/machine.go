@@ -56,8 +56,10 @@ type Orchestrator struct {
 	syncNodesCh     chan struct{}
 	rediscoverCh    chan struct{}
 
-	pullInterval time.Duration
-	pushInterval time.Duration
+	pullInterval    time.Duration
+	pushInterval    time.Duration
+	discoveryTicker *time.Ticker
+	statusTicker    *time.Ticker
 }
 
 // New creates a machine orchestrator from the given config.
@@ -101,13 +103,19 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	discoveryTicker := time.NewTicker(o.pullInterval)
 	statusTicker := time.NewTicker(o.pushInterval)
+	o.discoveryTicker = discoveryTicker
+	o.statusTicker = statusTicker
 	wsDiscoveryInterval := time.Duration(o.cfg.WS.DiscoveryInterval) * time.Second
 	if wsDiscoveryInterval < 30*time.Second {
 		wsDiscoveryInterval = 60 * time.Second
 	}
 	wsDiscoveryTicker := time.NewTicker(wsDiscoveryInterval)
-	defer discoveryTicker.Stop()
-	defer statusTicker.Stop()
+	defer func() {
+		discoveryTicker.Stop()
+		statusTicker.Stop()
+		o.discoveryTicker = nil
+		o.statusTicker = nil
+	}()
 	defer wsDiscoveryTicker.Stop()
 
 	for {
@@ -175,7 +183,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// the node mailbox + status channel to the Service.
 	nodeID := mn.ID
 	registerFn := func(st chan<- controlplane.StatusChange) *controlplane.NodeMailbox {
-		o.registerNode(nodeID, st)
+		o.registerNodeForMailbox(nodeID, mb, st)
 		return mb
 	}
 
@@ -196,22 +204,57 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 }
 
 func (o *Orchestrator) stopNode(nodeID int) {
-	o.mu.Lock()
-	h, ok := o.nodes[nodeID]
-	if !ok {
-		o.mu.Unlock()
+	o.stopNodes([]int{nodeID})
+}
+
+// stopNodes removes and cancels the specified nodes, cleaning up their mailbox
+// and status registrations immediately, then waits in parallel for all of them
+// to stop so removed ports are freed before any newly added nodes start.
+func (o *Orchestrator) stopNodes(nodeIDs []int) {
+	if len(nodeIDs) == 0 {
 		return
 	}
-	delete(o.nodes, nodeID)
+
+	var handles []*nodeHandle
+	var stoppedIDs []int
+	o.mu.Lock()
+	for _, nodeID := range nodeIDs {
+		if h, ok := o.nodes[nodeID]; ok {
+			delete(o.nodes, nodeID)
+			handles = append(handles, h)
+			stoppedIDs = append(stoppedIDs, nodeID)
+		}
+	}
 	o.mu.Unlock()
 
+	if len(handles) == 0 {
+		return
+	}
+
 	o.eventsMu.Lock()
-	delete(o.mailboxes, nodeID)
+	for _, nodeID := range stoppedIDs {
+		delete(o.mailboxes, nodeID)
+		delete(o.statuses, nodeID)
+	}
 	o.eventsMu.Unlock()
 
-	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
-	h.cancel()
-	<-h.done
+	for _, nodeID := range stoppedIDs {
+		nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
+	}
+	for _, h := range handles {
+		h.cancel()
+	}
+
+	var wg sync.WaitGroup
+	for _, h := range handles {
+		h := h
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-h.done
+		}()
+	}
+	wg.Wait()
 }
 
 func (o *Orchestrator) stopAll() {
@@ -248,6 +291,7 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
 	}
+	o.applyIntervals(nodesResp.BaseConfig)
 	o.reconcileNodes(ctx, nodesResp.Nodes)
 }
 
@@ -303,8 +347,8 @@ func (o *Orchestrator) reconcileNodes(ctx context.Context, nodes []panel.Machine
 	}
 	o.mu.Unlock()
 
-	for _, id := range toRemove {
-		o.stopNode(id)
+	if len(toRemove) > 0 {
+		o.stopNodes(toRemove)
 	}
 
 	for _, n := range nodes {
@@ -438,6 +482,17 @@ func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusCha
 	o.eventsMu.Unlock()
 }
 
+// registerNodeForMailbox registers the status channel only if the node's
+// mailbox is still active, preventing a leaked status entry if stopNode raced
+// ahead of Initial().
+func (o *Orchestrator) registerNodeForMailbox(nodeID int, mb *controlplane.NodeMailbox, st chan<- controlplane.StatusChange) {
+	o.eventsMu.Lock()
+	if o.mailboxes[nodeID] == mb {
+		o.statuses[nodeID] = st
+	}
+	o.eventsMu.Unlock()
+}
+
 // cleanupExitedNode removes a node's handle and mailbox when its Service.Run
 // exits (for instance due to an error), allowing subsequent rediscovery or
 // sync.config events to restart the node once the panel config is fixed.
@@ -457,20 +512,35 @@ func (o *Orchestrator) cleanupExitedNode(nodeID int, handle *nodeHandle) {
 }
 
 func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
-	if bc.PullInterval <= 0 {
-		o.pullInterval = 60 * time.Second
-	} else {
-		o.pullInterval = time.Duration(bc.PullInterval) * time.Second
-		if o.pullInterval < 5*time.Second {
-			o.pullInterval = 5 * time.Second
+	newPull := 60 * time.Second
+	if bc.PullInterval > 0 {
+		newPull = time.Duration(bc.PullInterval) * time.Second
+		if newPull < 5*time.Second {
+			newPull = 5 * time.Second
 		}
 	}
-	if bc.PushInterval <= 0 {
-		o.pushInterval = 60 * time.Second
-	} else {
-		o.pushInterval = time.Duration(bc.PushInterval) * time.Second
-		if o.pushInterval < 5*time.Second {
-			o.pushInterval = 5 * time.Second
+	if newPull != o.pullInterval {
+		prev := o.pullInterval
+		o.pullInterval = newPull
+		if o.discoveryTicker != nil {
+			o.discoveryTicker.Reset(newPull)
+			nlog.Core().Info("machine: discovery interval updated", "old", prev, "new", newPull)
+		}
+	}
+
+	newPush := 60 * time.Second
+	if bc.PushInterval > 0 {
+		newPush = time.Duration(bc.PushInterval) * time.Second
+		if newPush < 5*time.Second {
+			newPush = 5 * time.Second
+		}
+	}
+	if newPush != o.pushInterval {
+		prev := o.pushInterval
+		o.pushInterval = newPush
+		if o.statusTicker != nil {
+			o.statusTicker.Reset(newPush)
+			nlog.Core().Info("machine: status interval updated", "old", prev, "new", newPush)
 		}
 	}
 }

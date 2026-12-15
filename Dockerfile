@@ -28,22 +28,29 @@ WORKDIR /etc/xboard-node
 
 # Config can be provided via file mount OR environment variables.
 # Env var mode (no config file needed):
+#   # Node mode:
 #   docker run -d --network=host \
 #     -e apiHost=https://panel.example.com \
 #     -e apiKey=YOUR_TOKEN \
 #     -e nodeID=1 \
 #     ghcr.io/zwhy-cs/xboard-node:latest
 #
+#   # Machine mode:
+#   docker run -d --network=host \
+#     -e apiHost=https://panel.example.com \
+#     -e MACHINE_ID=1 \
+#     -e MACHINE_TOKEN=YOUR_MACHINE_TOKEN \
+#     ghcr.io/zwhy-cs/xboard-node:latest
+#
 # Supported env vars:
-#   apiHost  / API_HOST    → panel URL
-#   apiKey   / API_KEY     → server token
-#   nodeID   / NODE_ID     → node ID
-#   nodeType / NODE_TYPE   → node type (optional)
-#   kernel   / KERNEL_TYPE → xray (default)
-#   domain   / DOMAIN      → TLS domain (enables auto_tls)
-#   certFile / CERT_FILE   → TLS cert path
-#   keyFile  / KEY_FILE    → TLS key path
-#   logLevel / LOG_LEVEL   → log level
+#   apiHost       / API_HOST    → panel URL
+#   apiKey        / API_KEY     → panel server token (Node mode)
+#   nodeID        / NODE_ID     → node ID (Node mode)
+#   nodeType      / NODE_TYPE   → node type (optional, Node mode)
+#   MACHINE_ID                  → machine ID (Machine mode)
+#   MACHINE_TOKEN               → machine token (Machine mode)
+#   kernel        / KERNEL_TYPE → xray (default)
+#   logLevel      / LOG_LEVEL   → log level
 
 ENTRYPOINT ["xboard-node"]
 CMD ["-c", "/etc/xboard-node/config.yml"]

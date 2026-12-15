@@ -27,6 +27,9 @@ DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_DOWNLOAD_BASE="https://github.com/zwhy-cs/Xboard-Node/releases"
+DEFAULT_INSTALLER_RAW_BASE="https://raw.githubusercontent.com/zwhy-cs/Xboard-Node"
+XRAY_LOG_PATTERN='^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
+LAST_HTTP_CODE=""
 
 ACTION="${DEFAULT_ACTION}"
 MODE=""
@@ -132,18 +135,18 @@ rollback_install() {
         else
             rm -f "$CLI_PATH"
         fi
+        if [ -d "$BACKUP_PATH/legacy" ]; then
+            local cfg nid
+            for cfg in "$BACKUP_PATH"/legacy/*/config.yml; do
+                [ -f "$cfg" ] || continue
+                nid=$(basename "$(dirname "$cfg")")
+                install -m 600 "$cfg" "${INSTALL_ROOT}/${nid}/config.yml"
+            done
+        fi
         if [ "$LEGACY_UPGRADE" -eq 1 ]; then
-            if [ -d "$BACKUP_PATH/legacy" ]; then
-                local cfg nid
-                for cfg in "$BACKUP_PATH"/legacy/*/config.yml; do
-                    [ -f "$cfg" ] || continue
-                    nid=$(basename "$(dirname "$cfg")")
-                    install -m 600 "$cfg" "${INSTALL_ROOT}/${nid}/config.yml"
-                done
-            fi
             systemctl daemon-reload || true
             local unit
-            for unit in "${LEGACY_RESTART_UNITS[@]}"; do
+            for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
                 [ -n "$unit" ] || continue
                 systemctl reset-failed "$unit" >/dev/null 2>&1 || true
                 systemctl restart "$unit" >/dev/null 2>&1 || true
@@ -174,16 +177,26 @@ rollback_install() {
     fi
     load_health_port_from_config "$CONFIG_FILE"
     systemctl daemon-reload || true
+    local std_rollback_failed=0
     if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
         systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
         systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
         if ! wait_for_health; then
             log_error "Rollback completed but restored service did not become healthy"
             show_recent_logs
-            return 1
+            std_rollback_failed=1
         fi
     else
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    local unit
+    for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
+        [ -n "$unit" ] || continue
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        systemctl restart "$unit" >/dev/null 2>&1 || true
+    done
+    if [ "$std_rollback_failed" -ne 0 ]; then
+        return 1
     fi
     log_warn "Rollback complete"
 }
@@ -562,25 +575,91 @@ resolve_download_url() {
     fi
 }
 
+curl_download_with_status() {
+    local url="$1"
+    local dest="$2"
+    local attempt=1
+    local max_attempts=3
+    LAST_HTTP_CODE=""
+    while [ "$attempt" -le "$max_attempts" ]; do
+        local code=""
+        local rc=0
+        code=$(curl -sSL -w '%{http_code}' "$url" -o "$dest" 2>/dev/null) || rc=$?
+        LAST_HTTP_CODE="$code"
+        if [ "$rc" -eq 0 ] && [ "$code" = "200" ] && [ -s "$dest" ]; then
+            return 0
+        fi
+        rm -f "$dest"
+        if [ "$code" = "404" ]; then
+            return 22
+        fi
+        if [ "$attempt" -lt "$max_attempts" ]; then
+            log_warn "Download failed (curl_rc=${rc}, http=${code:-none}), retrying (${attempt}/${max_attempts})..."
+            sleep 2
+        fi
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
 download_release_artifact() {
     local artifact="$1"
     local dest="$2"
     resolve_download_url "$artifact" "$RELEASE_VERSION"
     log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
-    if curl -fsSL --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$dest" && [ -s "$dest" ]; then
+    local rc=0
+    curl_download_with_status "$DOWNLOAD_URL" "$dest" || rc=$?
+    if [ "$rc" -eq 0 ]; then
         return 0
     fi
-    if [ "$RELEASE_VERSION" = "latest" ]; then
-        log_warn "Release 'latest' unavailable for ${artifact}, falling back to 'dev' release"
+    if [ "$RELEASE_VERSION" = "latest" ] && [ "$LAST_HTTP_CODE" = "404" ]; then
+        log_warn "Release 'latest' returned HTTP 404 for ${artifact}, falling back to 'dev' release"
         RELEASE_VERSION="dev"
         resolve_download_url "$artifact" "dev"
         log_step "Downloading ${artifact}: ${DOWNLOAD_URL}"
-        if curl -fsSL --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$dest" && [ -s "$dest" ]; then
+        rc=0
+        curl_download_with_status "$DOWNLOAD_URL" "$dest" || rc=$?
+        if [ "$rc" -eq 0 ]; then
             return 0
         fi
     fi
-    log_error "Failed to download ${artifact} from ${DOWNLOAD_URL}"
+    log_error "Failed to download ${artifact} from ${DOWNLOAD_URL} (http=${LAST_HTTP_CODE:-none})"
     return 1
+}
+
+refresh_local_install_script() {
+    if [ -f "$0" ] && [ "$(realpath "$0" 2>/dev/null || echo "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
+        install -m 755 "$0" "$INSTALLER_COPY_PATH"
+        return 0
+    fi
+    if [ ! -d "$INSTALL_ROOT" ]; then
+        return 0
+    fi
+    local ref="$RELEASE_VERSION"
+    if [ -z "$ref" ] || [ "$ref" = "latest" ]; then
+        ref="dev"
+    fi
+    local tmp_script="${TMP_DIR:-/tmp}/install.sh.new"
+    local url="${DEFAULT_INSTALLER_RAW_BASE}/${ref}/install.sh"
+    local rc=0
+    curl_download_with_status "$url" "$tmp_script" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$LAST_HTTP_CODE" = "404" ] && [ "$ref" != "dev" ]; then
+        url="${DEFAULT_INSTALLER_RAW_BASE}/dev/install.sh"
+        rc=0
+        curl_download_with_status "$url" "$tmp_script" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] || [ ! -s "$tmp_script" ]; then
+        rm -f "$tmp_script"
+        log_warn "Failed to refresh ${INSTALLER_COPY_PATH} from ${url}; keeping existing copy"
+        return 0
+    fi
+    if [ "$(head -c 2 "$tmp_script" 2>/dev/null || true)" != "#!" ]; then
+        rm -f "$tmp_script"
+        log_warn "Downloaded install.sh failed validation; keeping existing copy"
+        return 0
+    fi
+    atomic_install_binary "$tmp_script" "$INSTALLER_COPY_PATH"
+    rm -f "$tmp_script"
 }
 
 stage_binary() {
@@ -866,6 +945,55 @@ discover_xboard_systemd_units() {
     fi
 }
 
+is_unit_installed() {
+    local unit="$1"
+    if [ -f "/etc/systemd/system/${unit}" ] || [ -f "/lib/systemd/system/${unit}" ] || [ -f "/usr/lib/systemd/system/${unit}" ]; then
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        local listed
+        listed=$(systemctl list-unit-files --no-legend --plain "$unit" 2>/dev/null | awk -v u="$unit" '$1 == u {print $1; exit}' || true)
+        if [ -n "$listed" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+discover_legacy_instance_units() {
+    local u
+    while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        if [ "$u" != "$SERVICE_NAME" ] && [ "$u" != "$TEMPLATE_SERVICE_NAME" ]; then
+            printf '%s\n' "$u"
+        fi
+    done < <(discover_xboard_systemd_units)
+}
+
+collect_legacy_restart_units() {
+    LEGACY_RESTART_UNITS=()
+    local candidates=()
+    local cfg nid unit st
+    for cfg in ${LEGACY_CONFIGS[@]+"${LEGACY_CONFIGS[@]}"}; do
+        nid=$(basename "$(dirname "$cfg")")
+        [ -n "$nid" ] && candidates+=("xboard-node@${nid}.service")
+    done
+    while IFS= read -r unit; do
+        [ -n "$unit" ] && candidates+=("$unit")
+    done < <(discover_legacy_instance_units)
+
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        return 0
+    fi
+    while IFS= read -r unit; do
+        [ -n "$unit" ] || continue
+        st=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
+        if [ "$st" = "active" ] || [ "$st" = "activating" ] || [ "$st" = "failed" ] || systemctl is-enabled "$unit" >/dev/null 2>&1; then
+            LEGACY_RESTART_UNITS+=("$unit")
+        fi
+    done < <(printf '%s\n' "${candidates[@]}" | sort -u)
+}
+
 is_safe_custom_cleanup_path() {
     local p="$1"
     p="${p#"${p%%[![:space:]]*}"}"
@@ -1017,16 +1145,9 @@ perform_legacy_template_upgrade() {
     atomic_install_binary "$TMP_DIR/xbctl" "$CLI_PATH"
     ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
 
-    local unit st
-    for cfg in "${LEGACY_CONFIGS[@]}"; do
-        nid=$(basename "$(dirname "$cfg")")
-        unit="xboard-node@${nid}.service"
-        st=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
-        if [ "$st" = "active" ] || [ "$st" = "activating" ] || [ "$st" = "failed" ] || systemctl is-enabled "$unit" >/dev/null 2>&1; then
-            LEGACY_RESTART_UNITS+=("$unit")
-        fi
-    done
+    collect_legacy_restart_units
 
+    local unit
     for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
         log_step "Restarting ${unit}"
         systemctl restart "$unit"
@@ -1037,6 +1158,7 @@ perform_legacy_template_upgrade() {
         fi
     done
 
+    refresh_local_install_script
     local new_ver
     new_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
     prune_old_backups 3
@@ -1046,6 +1168,7 @@ perform_legacy_template_upgrade() {
 perform_upgrade() {
     detect_current_state
     discover_legacy_node_configs
+    LEGACY_RESTART_UNITS=()
 
     local old_ver="unknown"
     if [ -x "$BINARY_PATH" ]; then
@@ -1062,22 +1185,40 @@ perform_upgrade() {
     fi
 
     log_info "Upgrading Xboard-Node (current: ${old_ver})"
+    if [ "${#LEGACY_CONFIGS[@]}" -gt 0 ]; then
+        log_step "Detected mixed deployment (${#LEGACY_CONFIGS[@]} coexisting legacy node config(s)); migrating, validating, and restarting all units"
+    fi
     TMP_DIR=$(mktemp -d)
     ensure_dirs
     stage_binary
     stage_xbctl
     render_service
     backup_existing_state
+    if [ "${#LEGACY_CONFIGS[@]}" -gt 0 ]; then
+        mkdir -p "$BACKUP_PATH/legacy"
+        local cfg nid
+        for cfg in "${LEGACY_CONFIGS[@]}"; do
+            nid=$(basename "$(dirname "$cfg")")
+            mkdir -p "$BACKUP_PATH/legacy/${nid}"
+            cp "$cfg" "$BACKUP_PATH/legacy/${nid}/config.yml"
+        done
+    fi
+
     migrate_legacy_kernel_in_config "$CONFIG_FILE"
     validate_config_with_staged "$CONFIG_FILE"
+    if [ "${#LEGACY_CONFIGS[@]}" -gt 0 ]; then
+        local cfg
+        for cfg in "${LEGACY_CONFIGS[@]}"; do
+            migrate_legacy_kernel_in_config "$cfg"
+            validate_config_with_staged "$cfg"
+        done
+        collect_legacy_restart_units
+    fi
     load_health_port_from_config "$CONFIG_FILE"
 
     atomic_install_binary "$TMP_DIR/xboard-node" "$BINARY_PATH"
     atomic_install_binary "$TMP_DIR/xbctl" "$CLI_PATH"
     ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
-    if [ -f "$0" ] && [ "$(realpath "$0" 2>/dev/null || echo "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
-        install -m 755 "$0" "$INSTALLER_COPY_PATH"
-    fi
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
@@ -1088,6 +1229,18 @@ perform_upgrade() {
         return 1
     fi
 
+    local unit
+    for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
+        log_step "Restarting coexisting legacy unit ${unit}"
+        systemctl restart "$unit"
+        if ! wait_for_unit_active "$unit"; then
+            log_error "Upgrade check failed for ${unit}"
+            journalctl -u "$unit" -n 20 --no-pager 2>/dev/null || true
+            return 1
+        fi
+    done
+
+    refresh_local_install_script
     local new_ver
     new_ver=$("$BINARY_PATH" -v 2>/dev/null || echo "unknown")
     "$CLI_PATH" config sync-meta --config "$CONFIG_FILE" --meta "$INSTALL_META" --version "$new_ver" >/dev/null 2>&1 || true
@@ -1097,18 +1250,39 @@ perform_upgrade() {
 
 perform_restart() {
     ensure_systemd
-    if [ ! -f "$SERVICE_PATH" ] && ! systemctl list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
-        log_error "Service ${SERVICE_NAME} is not installed"
+    local has_std=0
+    if is_unit_installed "$SERVICE_NAME"; then
+        has_std=1
+    fi
+    discover_legacy_node_configs
+    collect_legacy_restart_units
+
+    if [ "$has_std" -eq 0 ] && [ "${#LEGACY_RESTART_UNITS[@]}" -eq 0 ]; then
+        log_error "No installed Xboard-Node service found (${SERVICE_NAME} or xboard-node@*.service)"
         exit 1
     fi
-    load_health_port_from_config "$CONFIG_FILE"
-    log_step "Restarting ${SERVICE_NAME}"
-    systemctl restart "$SERVICE_NAME"
-    if ! wait_for_health; then
-        log_error "Restart health check failed"
-        show_recent_logs
-        exit 1
+
+    if [ "$has_std" -eq 1 ]; then
+        load_health_port_from_config "$CONFIG_FILE"
+        log_step "Restarting ${SERVICE_NAME}"
+        systemctl restart "$SERVICE_NAME"
+        if ! wait_for_health; then
+            log_error "Restart health check failed"
+            show_recent_logs
+            exit 1
+        fi
     fi
+
+    local unit
+    for unit in ${LEGACY_RESTART_UNITS[@]+"${LEGACY_RESTART_UNITS[@]}"}; do
+        log_step "Restarting ${unit}"
+        systemctl restart "$unit"
+        if ! wait_for_unit_active "$unit"; then
+            log_error "Restart health check failed for ${unit}"
+            journalctl -u "$unit" -n 20 --no-pager 2>/dev/null || true
+            exit 1
+        fi
+    done
     log_info "Restart succeeded"
 }
 
@@ -1315,17 +1489,43 @@ perform_status() {
     fi
 
     detect_current_state
+    local has_std=0
+    if is_unit_installed "$SERVICE_NAME"; then
+        has_std=1
+    fi
+    local legacy_units=()
+    local u
+    while IFS= read -r u; do
+        [ -n "$u" ] && legacy_units+=("$u")
+    done < <(discover_legacy_instance_units)
+
     echo
     echo -e "${BOLD}xboard-node status${NC}"
     echo "  state:   ${CURRENT_STATE}"
-    if [ -f "$SERVICE_PATH" ]; then
+    if [ "$has_std" -eq 1 ] || [ "${#legacy_units[@]}" -eq 0 ]; then
         echo "  service: $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive)"
     fi
+    for u in ${legacy_units[@]+"${legacy_units[@]}"}; do
+        echo "  legacy:  ${u} ($(systemctl is-active "$u" 2>/dev/null || echo inactive))"
+    done
     echo
     echo "Latest 20 xray logs:"
     if command -v journalctl >/dev/null 2>&1; then
+        local unit_args=()
+        if [ "$has_std" -eq 1 ] || [ "${#legacy_units[@]}" -eq 0 ]; then
+            unit_args+=(-u "$SERVICE_NAME")
+        fi
+        for u in ${legacy_units[@]+"${legacy_units[@]}"}; do
+            unit_args+=(-u "$u")
+        done
+        local raw_logs=""
+        local jrc=0
+        raw_logs=$(journalctl "${unit_args[@]}" --no-pager -o cat -g "$XRAY_LOG_PATTERN" -n 20 2>/dev/null) || jrc=$?
+        if [ "$jrc" -ne 0 ]; then
+            raw_logs=$(journalctl "${unit_args[@]}" --no-pager -o cat -n 5000 2>/dev/null || true)
+        fi
         local logs
-        logs=$(journalctl -u "$SERVICE_NAME" --no-pager -o cat -n 500 2>/dev/null | grep -E '^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -n 20 || true)
+        logs=$(printf '%s\n' "$raw_logs" | grep -E "$XRAY_LOG_PATTERN" | tail -n 20 || true)
         if [ -n "$logs" ]; then
             printf '%s\n' "$logs"
         else

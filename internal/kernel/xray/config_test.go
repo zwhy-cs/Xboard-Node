@@ -719,3 +719,203 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 		t.Fatalf("unexpected unsupported reusePort in sockopt: %v", sockopt2)
 	}
 }
+
+func TestBuildConfig_RealityTransportEnforcement(t *testing.T) {
+	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+	for _, allowed := range []string{"", "tcp", "raw", "xhttp", "splithttp", "grpc"} {
+		t.Run("allowed_"+allowed, func(t *testing.T) {
+			nc := panel.NodeConfig{
+				Protocol:   "vless",
+				ServerPort: 443,
+				Network:    allowed,
+				TLS:        2,
+				TLSSettings: map[string]interface{}{
+					"private_key": validPK,
+					"server_name": "www.example.com",
+				},
+			}
+			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+			if err != nil {
+				t.Fatalf("expected transport %q to succeed, got error: %v", allowed, err)
+			}
+			rawJSON, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("marshal config: %v", err)
+			}
+			if _, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON)); err != nil {
+				t.Fatalf("xray serial.LoadJSONConfig failed for transport %q: %v", allowed, err)
+			}
+		})
+	}
+
+	for _, rejected := range []string{"ws", "websocket", "httpupgrade", "kcp", "mkcp", "h2", "quic"} {
+		t.Run("rejected_"+rejected, func(t *testing.T) {
+			nc := panel.NodeConfig{
+				Protocol:   "vless",
+				ServerPort: 443,
+				Network:    rejected,
+				TLS:        2,
+				TLSSettings: map[string]interface{}{
+					"private_key": validPK,
+					"server_name": "www.example.com",
+				},
+			}
+			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+			if err == nil {
+				t.Fatalf("expected REALITY transport %q to fail buildConfigValidated", rejected)
+			}
+			if _, hasInbounds := cfg["inbounds"]; hasInbounds {
+				t.Fatalf("expected no inbound for unsupported REALITY transport %q", rejected)
+			}
+		})
+	}
+}
+
+func TestBuildConfig_RealityShortIDsAndDerivedServerNames(t *testing.T) {
+	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+	t.Run("empty PHP short_id array falls back to empty string and dest derives serverNames", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "vless",
+			ServerPort: 443,
+			Network:    "tcp",
+			TLS:        2,
+			TLSSettings: map[string]interface{}{
+				"private_key": validPK,
+				"short_id":    []interface{}{},
+				"dest":        "www.microsoft.com:443",
+			},
+		}
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfigValidated failed: %v", err)
+		}
+		reality := cfg["inbounds"].([]M)[0]["streamSettings"].(M)["realitySettings"].(M)
+		sids := reality["shortIds"].([]string)
+		if len(sids) != 1 || sids[0] != "" {
+			t.Fatalf("shortIds = %#v, want [\"\"]", sids)
+		}
+		sns := reality["serverNames"].([]string)
+		if len(sns) != 1 || sns[0] != "www.microsoft.com" {
+			t.Fatalf("serverNames = %#v, want [www.microsoft.com]", sns)
+		}
+		if reality["dest"] != "www.microsoft.com:443" {
+			t.Fatalf("dest = %v, want www.microsoft.com:443", reality["dest"])
+		}
+		rawJSON, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON)); err != nil {
+			t.Fatalf("xray serial.LoadJSONConfig failed: %v", err)
+		}
+	})
+
+	t.Run("plural short_ids and bare target host", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "vless",
+			ServerPort: 443,
+			Network:    "tcp",
+			TLS:        2,
+			TLSSettings: map[string]interface{}{
+				"private_key": validPK,
+				"short_ids":   []string{"a1b2", ""},
+				"target":      "www.apple.com",
+				"server_port": "8443",
+			},
+		}
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfigValidated failed: %v", err)
+		}
+		reality := cfg["inbounds"].([]M)[0]["streamSettings"].(M)["realitySettings"].(M)
+		sids := reality["shortIds"].([]string)
+		if len(sids) != 2 || sids[0] != "a1b2" || sids[1] != "" {
+			t.Fatalf("shortIds = %#v, want [a1b2 \"\"]", sids)
+		}
+		sns := reality["serverNames"].([]string)
+		if len(sns) != 1 || sns[0] != "www.apple.com" {
+			t.Fatalf("serverNames = %#v, want [www.apple.com]", sns)
+		}
+		if reality["dest"] != "www.apple.com:8443" {
+			t.Fatalf("dest = %v, want www.apple.com:8443", reality["dest"])
+		}
+		rawJSON, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON)); err != nil {
+			t.Fatalf("xray serial.LoadJSONConfig failed: %v", err)
+		}
+	})
+}
+
+func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
+	t.Run("uppercase SS2022 cipher normalized", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     " 2022-BLAKE3-AES-128-GCM ",
+			ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+		}
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfigValidated failed: %v", err)
+		}
+		settings := cfg["inbounds"].([]M)[0]["settings"].(M)
+		if settings["method"] != "2022-blake3-aes-128-gcm" {
+			t.Fatalf("method = %v, want 2022-blake3-aes-128-gcm", settings["method"])
+		}
+	})
+
+	t.Run("uppercase traditional AEAD cipher normalized", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     " AES-256-GCM ",
+		}
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfigValidated failed: %v", err)
+		}
+		settings := cfg["inbounds"].([]M)[0]["settings"].(M)
+		if settings["method"] != "aes-256-gcm" {
+			t.Fatalf("method = %v, want aes-256-gcm", settings["method"])
+		}
+	})
+
+	t.Run("rejects 2022-blake3-chacha20-poly1305", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "2022-blake3-chacha20-poly1305",
+			ServerKey:  base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		}
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+			t.Fatal("expected 2022-blake3-chacha20-poly1305 to be rejected")
+		}
+	})
+
+	t.Run("rejects SS2022 without server_key", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "2022-blake3-aes-128-gcm",
+		}
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+			t.Fatal("expected SS2022 without server_key to be rejected")
+		}
+	})
+
+	t.Run("rejects unknown cipher", func(t *testing.T) {
+		nc := panel.NodeConfig{
+			Protocol:   "shadowsocks",
+			ServerPort: 8388,
+			Cipher:     "aes-128-cfb",
+		}
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+			t.Fatal("expected unknown cipher aes-128-cfb to be rejected")
+		}
+	})
+}

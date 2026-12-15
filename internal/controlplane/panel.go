@@ -92,7 +92,12 @@ func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll config normalize: %w", err)
 	}
-	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
+	snap := Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}
+	if configSnapshot != nil {
+		snap.PushInterval = configSnapshot.BaseConfig.PushInterval
+		snap.PullInterval = configSnapshot.BaseConfig.PullInterval
+	}
+	return snap, nil
 }
 
 func (p *PanelControlPlane) Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (PushClient, error) {

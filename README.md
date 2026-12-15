@@ -35,10 +35,10 @@ docker run -d --restart=always --network=host \
 
 ## Management (`xbctl`)
 
-Run `xbctl` directly for the interactive menu, or invoke any of the four commands:
+Run `sudo xbctl` directly for the interactive menu, or invoke any of the four commands:
 
 ```bash
-xbctl status             # View Xboard-Node status + latest 20 xray logs
+sudo xbctl status        # View Xboard-Node status + latest 20 xray logs
 sudo xbctl uninstall     # Completely remove Xboard-Node (service, binaries, configs & data)
 sudo xbctl upgrade       # Upgrade existing Node/Machine installation (auto rollback on failure)
 sudo xbctl restart       # Restart Xboard-Node service and verify health

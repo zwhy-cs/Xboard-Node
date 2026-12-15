@@ -93,3 +93,17 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestPanelControlPlanePollReturnsBaseConfigIntervals(t *testing.T) {
+	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"cipher":"aes-128-gcm","base_config":{"push_interval":30,"pull_interval":15}}`)
+	defer server.Close()
+
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "xray"})
+	snap, err := cp.Poll(context.Background())
+	if err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	if snap.PushInterval != 30 || snap.PullInterval != 15 {
+		t.Fatalf("intervals = (%d, %d), want (30, 15)", snap.PushInterval, snap.PullInterval)
+	}
+}

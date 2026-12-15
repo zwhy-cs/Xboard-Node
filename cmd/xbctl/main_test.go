@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -410,5 +411,121 @@ func TestRunConfigInitAvoidsHealthPortConflict(t *testing.T) {
 	}
 	if root.Instances[0].HealthPort != 65530 || root.Instances[1].HealthPort != 0 {
 		t.Fatalf("HealthPorts = (%d, %d), want (65530, 0)", root.Instances[0].HealthPort, root.Instances[1].HealthPort)
+	}
+}
+
+func TestBuildJournalctlXrayArgsAndExtractXrayLogLines(t *testing.T) {
+	grepArgs := buildJournalctlXrayArgs([]string{"xboard-node.service", "xboard-node@1.service"}, 20, true)
+	joinedGrep := strings.Join(grepArgs, " ")
+	for _, want := range []string{"-u xboard-node.service", "-u xboard-node@1.service", "-o cat", "-g " + xrayLogLinePattern, "-n 20"} {
+		if !strings.Contains(joinedGrep, want) {
+			t.Errorf("grep args %q missing %q", joinedGrep, want)
+		}
+	}
+
+	fbArgs := buildJournalctlXrayArgs([]string{"xboard-node@1.service"}, fallbackJournalLines, false)
+	joinedFB := strings.Join(fbArgs, " ")
+	if strings.Contains(joinedFB, "-g ") {
+		t.Errorf("fallback args %q should not contain -g", joinedFB)
+	}
+	if !strings.Contains(joinedFB, "-u xboard-node@1.service") || !strings.Contains(joinedFB, "-n 5000") {
+		t.Errorf("unexpected fallback args: %q", joinedFB)
+	}
+
+	raw := strings.Join([]string{
+		"-- Boot abcdef --",
+		"22:00:00.100 INFO [core] report pushed",
+		"2026/12/15 22:00:01 [Warning] core: Xray 26.11.9 started",
+		"2026/12/15 22:00:02 from 1.2.3.4:1000 accepted tcp:example.com:443 [direct]",
+		"2026/12/15 22:00:03 from 1.2.3.4:1001 accepted tcp:example.org:443 [direct]",
+		"-- No entries --",
+	}, "\n")
+	got := extractXrayLogLines(raw, 2)
+	if len(got) != 2 {
+		t.Fatalf("extractXrayLogLines() len = %d, want 2 (%v)", len(got), got)
+	}
+	if !strings.Contains(got[0], "22:00:02") || !strings.Contains(got[1], "22:00:03") {
+		t.Errorf("expected latest 2 xray lines, got %v", got)
+	}
+}
+
+func TestCollectStatusJournalUnits(t *testing.T) {
+	if got := collectStatusJournalUnits(true, nil); len(got) != 1 || got[0] != serviceName {
+		t.Errorf("standard only = %v, want [%s]", got, serviceName)
+	}
+	if got := collectStatusJournalUnits(false, []string{"xboard-node@1.service", "xboard-node@2.service"}); len(got) != 2 || got[0] != "xboard-node@1.service" || got[1] != "xboard-node@2.service" {
+		t.Errorf("legacy only = %v, want [xboard-node@1.service xboard-node@2.service]", got)
+	}
+	if got := collectStatusJournalUnits(true, []string{"xboard-node@1.service"}); len(got) != 2 || got[0] != serviceName || got[1] != "xboard-node@1.service" {
+		t.Errorf("mixed = %v, want [%s xboard-node@1.service]", got, serviceName)
+	}
+	if got := collectStatusJournalUnits(false, nil); len(got) != 1 || got[0] != serviceName {
+		t.Errorf("empty fallback = %v, want [%s]", got, serviceName)
+	}
+}
+
+func TestWriteInstallMetaVersionedMultiNode(t *testing.T) {
+	dir := t.TempDir()
+	metaPath := filepath.Join(dir, "install-meta.json")
+	root := &config.RootConfig{
+		Instances: []config.Config{
+			{
+				InstanceID: "multi-node-1",
+				Panel:      config.PanelConfig{URL: "https://panel.example.com"},
+				Nodes: []config.NodeEntry{
+					{NodeID: 10},
+					{NodeID: 20},
+				},
+				HealthPort: 65530,
+			},
+			{
+				InstanceID: "machine-3",
+				Panel:      config.PanelConfig{URL: "https://panel.example.com"},
+				Machine:    &config.MachineConfig{MachineID: 3},
+			},
+		},
+	}
+
+	if err := writeInstallMetaVersioned(metaPath, root, "v1.0.2", "multi-node-1"); err != nil {
+		t.Fatalf("writeInstallMetaVersioned() error = %v", err)
+	}
+	meta, err := loadInstallMeta(metaPath)
+	if err != nil {
+		t.Fatalf("loadInstallMeta() error = %v", err)
+	}
+	if len(meta.Instances) != 2 {
+		t.Fatalf("len(meta.Instances) = %d, want 2", len(meta.Instances))
+	}
+	multi := meta.Instances[0]
+	if len(multi.NodeIDs) != 2 || multi.NodeIDs[0] != 10 || multi.NodeIDs[1] != 20 {
+		t.Fatalf("multi.NodeIDs = %v, want [10 20]", multi.NodeIDs)
+	}
+	if got := formatTargetWithNodes(multi.NodeID, multi.NodeIDs, multi.MachineID); got != "node_ids=10,20" {
+		t.Errorf("formatTargetWithNodes(multi) = %q, want node_ids=10,20", got)
+	}
+	mach := meta.Instances[1]
+	if mach.MachineID == nil || *mach.MachineID != 3 || len(mach.NodeIDs) != 0 {
+		t.Fatalf("unexpected machine summary: %+v", mach)
+	}
+	if got := formatTargetWithNodes(mach.NodeID, mach.NodeIDs, mach.MachineID); got != "machine_id=3" {
+		t.Errorf("formatTargetWithNodes(machine) = %q, want machine_id=3", got)
+	}
+}
+
+func TestResolveInstallScriptURLAndPermissionCheck(t *testing.T) {
+	if got := resolveInstallScriptURL("latest"); got != installScriptRawBase+"/dev/install.sh" {
+		t.Errorf("latest URL = %q", got)
+	}
+	if got := resolveInstallScriptURL(""); got != installScriptRawBase+"/dev/install.sh" {
+		t.Errorf("empty URL = %q", got)
+	}
+	if got := resolveInstallScriptURL("v1.0.2"); got != installScriptRawBase+"/v1.0.2/install.sh" {
+		t.Errorf("tag URL = %q", got)
+	}
+	if !isPermissionDenied(fmt.Errorf("wrapped: %w", os.ErrPermission)) {
+		t.Error("expected wrapped os.ErrPermission to be detected")
+	}
+	if isPermissionDenied(os.ErrNotExist) || isPermissionDenied(nil) {
+		t.Error("non-permission error should not match isPermissionDenied")
 	}
 }

@@ -119,7 +119,12 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}
-	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
+	snap := Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}
+	if configSnapshot != nil {
+		snap.PushInterval = configSnapshot.BaseConfig.PushInterval
+		snap.PullInterval = configSnapshot.BaseConfig.PullInterval
+	}
+	return snap, nil
 }
 
 func (p *MachinePanelControlPlane) Discover(

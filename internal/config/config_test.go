@@ -300,10 +300,11 @@ standalone:
   node:
     protocol: "vless"
     server_port: 8443
-    network: "ws"
-    tls: 1
-    network_settings:
-      path: "/ws"
+    network: "tcp"
+    tls: 2
+    tls_settings:
+      private_key: "test-private-key"
+      server_name: "www.example.com"
   users:
     - id: 1
       uuid: "11111111-1111-1111-1111-111111111111"
@@ -338,14 +339,65 @@ func TestLoad_StandaloneRequiresUsers(t *testing.T) {
 standalone:
   enabled: true
   node:
-    protocol: "trojan"
-    server_port: 443
+    protocol: "shadowsocks"
+    server_port: 8388
+    cipher: "aes-128-gcm"
 kernel:
   type: xray
 `)
 	_, err := Load(path)
 	if err == nil {
 		t.Fatal("expected error for standalone mode without users")
+	}
+}
+
+func TestLoad_StandaloneProtocolGuard(t *testing.T) {
+	validSS := writeTemp(t, `
+standalone:
+  enabled: true
+  node:
+    protocol: "shadowsocks"
+    server_port: 8388
+    cipher: "aes-128-gcm"
+  users:
+    - id: 1
+      uuid: "11111111-1111-1111-1111-111111111111"
+kernel:
+  type: xray
+`)
+	if _, err := Load(validSS); err != nil {
+		t.Fatalf("expected shadowsocks standalone config to load, got: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		proto string
+		tls   int
+	}{
+		{"vless without tls", "vless", 0},
+		{"vless standard tls", "vless", 1},
+		{"trojan unsupported", "trojan", 1},
+		{"vmess unsupported", "vmess", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTemp(t, fmt.Sprintf(`
+standalone:
+  enabled: true
+  node:
+    protocol: %q
+    server_port: 443
+    tls: %d
+  users:
+    - id: 1
+      uuid: "11111111-1111-1111-1111-111111111111"
+kernel:
+  type: xray
+`, tc.proto, tc.tls))
+			if _, err := Load(path); err == nil {
+				t.Fatalf("expected standalone config (%s, tls=%d) to be rejected", tc.proto, tc.tls)
+			}
+		})
 	}
 }
 

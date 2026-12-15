@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -11,8 +12,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/protocol"
 	xrayCore "github.com/xtls/xray-core/core"
 	xraystats "github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport"
@@ -327,4 +330,340 @@ func TestXrayCloseUserConnectionsInterruptsDispatcher(t *testing.T) {
 	if !r.interrupted.Load() || !w.interrupted.Load() {
 		t.Fatalf("expected active connection to be interrupted for old-uuid")
 	}
+}
+
+func TestParseCipherTypeAndToMemoryUserStrictShadowsocks(t *testing.T) {
+	ct, err := parseCipherType(" AES-128-GCM ")
+	if err != nil || ct != shadowsocks.CipherType_AES_128_GCM {
+		t.Fatalf("parseCipherType(AES-128-GCM) = (%v, %v), want AES_128_GCM", ct, err)
+	}
+	if _, err := parseCipherType("aes-128-cfb"); err == nil {
+		t.Fatal("expected unknown cipher aes-128-cfb to return error")
+	}
+	if _, err := parseCipherType(""); err == nil {
+		t.Fatal("expected empty cipher to return error")
+	}
+
+	u := model.UserSpec{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
+	if _, err := toMemoryUser("shadowsocks", &model.NodeSpec{
+		Protocol: "shadowsocks",
+		Cipher:   "2022-blake3-chacha20-poly1305",
+	}, u); err == nil {
+		t.Fatal("expected 2022-blake3-chacha20-poly1305 to fail toMemoryUser")
+	}
+	if _, err := toMemoryUser("shadowsocks", &model.NodeSpec{
+		Protocol: "shadowsocks",
+		Cipher:   "unknown-cipher",
+	}, u); err == nil {
+		t.Fatal("expected unknown shadowsocks cipher to fail toMemoryUser")
+	}
+	if mu, err := toMemoryUser("shadowsocks", &model.NodeSpec{
+		Protocol: "shadowsocks",
+		Cipher:   " 2022-BLAKE3-AES-128-GCM ",
+	}, u); err != nil || mu == nil {
+		t.Fatalf("expected normalized SS2022 cipher to succeed, got (%v, %v)", mu, err)
+	}
+}
+
+type stubUserManager struct {
+	addErr     error
+	removeErr  error
+	added      []*protocol.MemoryUser
+	removed    []string
+	addCalls   int
+	remCalls   int
+}
+
+func (s *stubUserManager) AddUser(_ context.Context, u *protocol.MemoryUser) error {
+	s.addCalls++
+	if s.addErr != nil {
+		return s.addErr
+	}
+	s.added = append(s.added, u)
+	return nil
+}
+
+func (s *stubUserManager) RemoveUser(_ context.Context, email string) error {
+	s.remCalls++
+	s.removed = append(s.removed, email)
+	if s.removeErr != nil {
+		return s.removeErr
+	}
+	return nil
+}
+
+func (s *stubUserManager) GetUser(_ context.Context, _ string) *protocol.MemoryUser   { return nil }
+func (s *stubUserManager) GetUsers(_ context.Context) []*protocol.MemoryUser          { return nil }
+func (s *stubUserManager) GetUsersCount(_ context.Context) int64                      { return int64(len(s.added)) }
+
+func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}}
+	newUsers := []model.UserSpec{{ID: 1, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"}}
+	nc := &model.NodeSpec{Protocol: "vless", TLS: 2, ServerPort: 443}
+	initialHash := kernel.ComputeHash(nc, oldUsers)
+
+	t.Run("benign not-found on RemoveUser proceeds without rebuild", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("User user@1 not found.")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = oldUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+			rebuildCalled = true
+			return nil
+		}
+
+		added, err := x.AddUsers(newUsers)
+		if err != nil {
+			t.Fatalf("AddUsers() error = %v", err)
+		}
+		if added != 1 {
+			t.Fatalf("added = %d, want 1", added)
+		}
+		if rebuildCalled {
+			t.Fatal("did not expect rebuild on benign not-found error")
+		}
+		if um.addCalls != 1 {
+			t.Fatalf("addCalls = %d, want 1", um.addCalls)
+		}
+	})
+
+	t.Run("non-not-found RemoveUser error triggers rebuild and preserves state on rebuild failure", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("validator locked")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = oldUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+			rebuildCalled = true
+			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
+				t.Fatalf("unexpected rebuild users: %+v", users)
+			}
+			return errors.New("bind failed")
+		}
+
+		if _, err := x.AddUsers(newUsers); err == nil {
+			t.Fatal("expected error when rebuild fails")
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild when RemoveUser returns non-not-found error")
+		}
+		if um.addCalls != 0 {
+			t.Fatalf("expected AddUser not called after RemoveUser failure, got %d", um.addCalls)
+		}
+		if x.users[0].UUID != oldUsers[0].UUID || x.lastKernelHash != initialHash {
+			t.Fatalf("expected x.users and lastKernelHash preserved on rebuild failure")
+		}
+	})
+
+	t.Run("AddUser error triggers rebuild", func(t *testing.T) {
+		um := &stubUserManager{addErr: errors.New("User user@1 already exists.")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = oldUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+			rebuildCalled = true
+			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
+				t.Fatalf("unexpected rebuild users: %+v", users)
+			}
+			return nil
+		}
+
+		added, err := x.AddUsers(newUsers)
+		if err != nil {
+			t.Fatalf("AddUsers() error = %v", err)
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild when AddUser fails")
+		}
+		if added != 1 {
+			t.Fatalf("added = %d, want 1", added)
+		}
+	})
+}
+
+func TestXrayUpdateUsersFallbackOnRemoveOrAddFailure(t *testing.T) {
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}}
+	newUsers := []model.UserSpec{{ID: 1, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"}}
+	nc := &model.NodeSpec{Protocol: "shadowsocks", Cipher: "aes-128-gcm", ServerPort: 8388}
+	initialHash := kernel.ComputeHash(nc, oldUsers)
+
+	t.Run("RemoveUser failure triggers rebuild and preserves state if rebuild fails", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("internal failure")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "shadowsocks"
+		x.nodeConfig = nc
+		x.users = oldUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+			rebuildCalled = true
+			return errors.New("restart failed")
+		}
+
+		if _, _, err := x.UpdateUsers(newUsers); err == nil {
+			t.Fatal("expected error when rebuild fails")
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild on non-not-found RemoveUser error")
+		}
+		if um.addCalls != 0 {
+			t.Fatalf("expected AddUser not called after RemoveUser failure, got %d", um.addCalls)
+		}
+		if x.users[0].UUID != oldUsers[0].UUID || x.lastKernelHash != initialHash {
+			t.Fatalf("expected x.users and lastKernelHash preserved on failed rebuild")
+		}
+	})
+
+	t.Run("AddUser failure triggers rebuild and succeeds when rebuild succeeds", func(t *testing.T) {
+		um := &stubUserManager{addErr: errors.New("duplicate")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "shadowsocks"
+		x.nodeConfig = nc
+		x.users = oldUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+			rebuildCalled = true
+			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
+				t.Fatalf("unexpected rebuild users: %+v", users)
+			}
+			return nil
+		}
+
+		added, removed, err := x.UpdateUsers(newUsers)
+		if err != nil {
+			t.Fatalf("UpdateUsers() error = %v", err)
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild on AddUser error")
+		}
+		if added != 1 || removed != 1 {
+			t.Fatalf("UpdateUsers() = (%d, %d), want (1, 1)", added, removed)
+		}
+	})
+}
+
+func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
+	allUsers := []model.UserSpec{
+		{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
+		{ID: 2, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"},
+	}
+	toRemove := []model.UserSpec{allUsers[0]}
+	nc := &model.NodeSpec{Protocol: "vless", TLS: 2, ServerPort: 443}
+	initialHash := kernel.ComputeHash(nc, allUsers)
+
+	t.Run("benign not-found skips without rebuild", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("User user@1 not found.")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = allUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+			rebuildCalled = true
+			return nil
+		}
+
+		removed, err := x.RemoveUsers(toRemove)
+		if err != nil {
+			t.Fatalf("RemoveUsers() error = %v", err)
+		}
+		if removed != 0 {
+			t.Fatalf("removed = %d, want 0 (already absent)", removed)
+		}
+		if rebuildCalled {
+			t.Fatal("did not expect rebuild on benign not-found error")
+		}
+		if len(x.users) != 1 || x.users[0].ID != 2 {
+			t.Fatalf("expected remaining user 2, got %+v", x.users)
+		}
+	})
+
+	t.Run("non-not-found error triggers rebuild and preserves state on rebuild failure", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("validator error")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = allUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec, _ kernel.TLSCert) error {
+			rebuildCalled = true
+			if len(kept) != 1 || kept[0].ID != 2 {
+				t.Fatalf("unexpected rebuild kept users: %+v", kept)
+			}
+			return errors.New("restart failed")
+		}
+
+		if _, err := x.RemoveUsers(toRemove); err == nil {
+			t.Fatal("expected error when rebuild fails")
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild on non-not-found RemoveUser error")
+		}
+		if len(x.users) != 2 || x.lastKernelHash != initialHash {
+			t.Fatalf("expected x.users and lastKernelHash preserved on rebuild failure")
+		}
+	})
+
+	t.Run("non-not-found error succeeds via rebuild", func(t *testing.T) {
+		um := &stubUserManager{removeErr: errors.New("validator error")}
+		rebuildCalled := false
+		x := New(config.KernelConfig{Type: "xray"})
+		x.instance = new(xrayCore.Instance)
+		x.limitDispatcher = newTestDispatcher()
+		x.protocol = "vless"
+		x.nodeConfig = nc
+		x.users = allUsers
+		x.lastKernelHash = initialHash
+		x.userManagerOverride = um
+		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec, _ kernel.TLSCert) error {
+			rebuildCalled = true
+			if len(kept) != 1 || kept[0].ID != 2 {
+				t.Fatalf("unexpected rebuild kept users: %+v", kept)
+			}
+			return nil
+		}
+
+		removed, err := x.RemoveUsers(toRemove)
+		if err != nil {
+			t.Fatalf("RemoveUsers() error = %v", err)
+		}
+		if !rebuildCalled {
+			t.Fatal("expected fallback rebuild on non-not-found RemoveUser error")
+		}
+		if removed != 1 {
+			t.Fatalf("removed = %d, want 1", removed)
+		}
+	})
 }

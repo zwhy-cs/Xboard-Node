@@ -36,7 +36,10 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if err := ValidateCustomRouteRules(n.CustomRouteRules, kernelType, availableTags); err != nil {
 		return fmt.Errorf("validate custom route rules: %w", err)
 	}
-	if err := validateTransportKernel(n.Network, kernelType); err != nil {
+	if err := validateTransportKernel(n, kernelType); err != nil {
+		return err
+	}
+	if err := validateShadowsocksSpec(n, kernelType); err != nil {
 		return err
 	}
 	return nil
@@ -50,12 +53,75 @@ var xrayUnsupportedTransports = map[string]bool{
 	"quic": true,
 }
 
-func validateTransportKernel(network, kernelType string) error {
-	net := strings.ToLower(strings.TrimSpace(network))
-	if kernelType == "xray" && xrayUnsupportedTransports[net] {
-		return fmt.Errorf("transport %q is not supported by xray-core; use xhttp, ws, grpc, httpupgrade, kcp, or tcp instead", net)
+// xrayRealitySupportedTransports lists transport types supported by upstream
+// xray-core v26.11+ with REALITY security (RAW/TCP, XHTTP, and gRPC).
+var xrayRealitySupportedTransports = map[string]bool{
+	"":          true,
+	"tcp":       true,
+	"raw":       true,
+	"xhttp":     true,
+	"splithttp": true,
+	"grpc":      true,
+}
+
+// xrayShadowsocksAEADCiphers lists legacy Shadowsocks AEAD ciphers accepted by
+// upstream xray-core.
+var xrayShadowsocksAEADCiphers = map[string]bool{
+	"aes-128-gcm":             true,
+	"aead_aes_128_gcm":        true,
+	"aes-256-gcm":             true,
+	"aead_aes_256_gcm":        true,
+	"chacha20-ietf-poly1305":  true,
+	"chacha20-poly1305":       true,
+	"aead_chacha20_poly1305":  true,
+	"xchacha20-ietf-poly1305": true,
+	"xchacha20-poly1305":      true,
+	"aead_xchacha20_poly1305": true,
+}
+
+func validateTransportKernel(n *NodeSpec, kernelType string) error {
+	if n == nil || kernelType != "xray" {
+		return nil
+	}
+	net := strings.ToLower(strings.TrimSpace(n.Network))
+	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	if proto == "vless" || n.TLS == 2 {
+		if !xrayRealitySupportedTransports[net] {
+			return fmt.Errorf("transport %q is not supported by xray-core REALITY; use tcp/raw, xhttp, or grpc", net)
+		}
+		return nil
+	}
+	if xrayUnsupportedTransports[net] {
+		return fmt.Errorf("transport %q is not supported by xray-core; use xhttp, grpc, or tcp instead", net)
 	}
 	return nil
+}
+
+func validateShadowsocksSpec(n *NodeSpec, kernelType string) error {
+	if n == nil || kernelType != "xray" {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(n.Protocol), "shadowsocks") {
+		return nil
+	}
+	cipher := strings.ToLower(strings.TrimSpace(n.Cipher))
+	if cipher == "" {
+		return nil
+	}
+	switch cipher {
+	case "2022-blake3-chacha20-poly1305":
+		return fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", n.Cipher)
+	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
+		if strings.TrimSpace(n.ServerKey) == "" {
+			return fmt.Errorf("shadowsocks 2022 cipher %q requires non-empty server_key", cipher)
+		}
+		return nil
+	default:
+		if !xrayShadowsocksAEADCiphers[cipher] {
+			return fmt.Errorf("unsupported shadowsocks cipher %q", n.Cipher)
+		}
+		return nil
+	}
 }
 
 func normalizeKernelType(value string) (string, error) {
