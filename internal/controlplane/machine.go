@@ -64,6 +64,7 @@ func (p *MachinePanelControlPlane) Initial(
 	}
 	users, err := p.client.GetUsers()
 	if err != nil {
+		p.client.ResetConfigETag()
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
 	if bootstrap.PushInterval == 0 && configSnapshot.BaseConfig.PushInterval > 0 {
@@ -74,6 +75,7 @@ func (p *MachinePanelControlPlane) Initial(
 	}
 	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
 	if err != nil {
+		p.client.ResetETags()
 		return Bootstrap{}, fmt.Errorf("machine initial config normalize: %w", err)
 	}
 	bootstrap.Users = model.UserSpecsFromPanel(users)
@@ -98,18 +100,33 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	}
 	users, err := p.client.GetUsers()
 	if err != nil {
+		if configSnapshot != nil {
+			p.client.ResetConfigETag()
+		}
 		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
 	}
 	select {
 	case <-ctx.Done():
+		if configSnapshot != nil {
+			p.client.ResetConfigETag()
+		}
+		if users != nil {
+			p.client.ResetUserETag()
+		}
 		return Snapshot{}, ctx.Err()
 	default:
 	}
+	userSpecs := model.UserSpecsFromPanel(users)
 	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
+		if configSnapshot != nil {
+			p.client.ResetConfigETag()
+		}
+		// Return freshly fetched users alongside the validation error so invalid
+		// node config never blocks user revocation / subscription resets.
+		return Snapshot{Users: userSpecs}, fmt.Errorf("machine poll normalize: %w", err)
 	}
-	snap := Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}
+	snap := Snapshot{Config: nodeSpec, Users: userSpecs}
 	if configSnapshot != nil {
 		snap.PushInterval = configSnapshot.BaseConfig.PushInterval
 		snap.PullInterval = configSnapshot.BaseConfig.PullInterval

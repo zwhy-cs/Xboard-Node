@@ -17,6 +17,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/service"
 )
 
+const defaultWSRediscoverAfter = 10 * time.Minute
+
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
 	cancel  context.CancelFunc
@@ -43,9 +45,12 @@ type Orchestrator struct {
 	statuses  map[int]chan<- controlplane.StatusChange
 
 	// Shared WS client (nil when WS is disabled).
-	wsMu     sync.RWMutex
-	ws       *panel.WSClient
-	wsCancel context.CancelFunc
+	wsMu              sync.RWMutex
+	ws                *panel.WSClient
+	wsCancel          context.CancelFunc
+	wsURL             string
+	wsDisconnectAt    time.Time
+	wsRediscoverAfter time.Duration
 
 	// Serialized node reconciliation: sync.nodes bursts coalesce into
 	// pendingNodes (latest-wins) and execute strictly in order on Run()'s loop.
@@ -139,11 +144,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.reportMachineStatus()
 
 		case <-wsDiscoveryTicker.C:
-			if o.getWS() == nil {
-				if o.tryStartWS(ctx) {
-					o.rediscover(ctx)
-				}
-			}
+			o.wsDiscovery(ctx)
 		}
 	}
 }
@@ -274,14 +275,7 @@ func (o *Orchestrator) stopAll() {
 		<-h.done
 	}
 
-	o.wsMu.Lock()
-	wsCancel := o.wsCancel
-	o.wsCancel = nil
-	o.ws = nil
-	o.wsMu.Unlock()
-	if wsCancel != nil {
-		wsCancel()
-	}
+	o.stopWS()
 }
 
 // ─── Node discovery ──────────────────────────────────────────────────────
@@ -391,6 +385,61 @@ func (o *Orchestrator) getWS() *panel.WSClient {
 	return o.ws
 }
 
+func (o *Orchestrator) stopWS() {
+	o.wsMu.Lock()
+	wsCancel := o.wsCancel
+	o.wsCancel = nil
+	o.ws = nil
+	o.wsURL = ""
+	o.wsDisconnectAt = time.Time{}
+	o.wsMu.Unlock()
+	if wsCancel != nil {
+		wsCancel()
+	}
+}
+
+func (o *Orchestrator) replaceWS(ctx context.Context, wsURL string) {
+	wsCfg := panel.WSClientConfig{
+		StatusInterval:   time.Duration(o.cfg.WS.StatusInterval) * time.Second,
+		HandshakeTimeout: time.Duration(o.cfg.WS.HandshakeTimeout) * time.Second,
+		BackoffInitial:   time.Duration(o.cfg.WS.BackoffInitial) * time.Second,
+		BackoffMax:       time.Duration(o.cfg.WS.BackoffMax) * time.Second,
+		MachineID:        o.cfg.Machine.MachineID,
+	}
+
+	var wsClient *panel.WSClient
+	wsClient = panel.NewWSClient(
+		wsURL,
+		o.cfg.Machine.Token,
+		0, // no single node_id
+		wsCfg,
+		func(ev panel.WSEvent) {
+			if o.getWS() != wsClient {
+				return
+			}
+			o.onWSEvent(ev)
+		},
+		func(st panel.WSStatusChange) {
+			o.onWSStatusFor(wsClient, st)
+		},
+		nil, // per-node status is sent via machineNodePush
+	)
+
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	o.wsMu.Lock()
+	oldCancel := o.wsCancel
+	o.ws = wsClient
+	o.wsCancel = wsCancel
+	o.wsURL = wsURL
+	o.wsDisconnectAt = time.Time{}
+	o.wsMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	go wsClient.Run(wsCtx)
+}
+
 func (o *Orchestrator) tryStartWS(ctx context.Context) bool {
 	hs, err := o.client.Handshake()
 	if err != nil {
@@ -402,33 +451,56 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) bool {
 		return false
 	}
 
-	wsCfg := panel.WSClientConfig{
-		StatusInterval:   time.Duration(o.cfg.WS.StatusInterval) * time.Second,
-		HandshakeTimeout: time.Duration(o.cfg.WS.HandshakeTimeout) * time.Second,
-		BackoffInitial:   time.Duration(o.cfg.WS.BackoffInitial) * time.Second,
-		BackoffMax:       time.Duration(o.cfg.WS.BackoffMax) * time.Second,
-		MachineID:        o.cfg.Machine.MachineID,
-	}
-
-	wsClient := panel.NewWSClient(
-		hs.WebSocket.WSURL,
-		o.cfg.Machine.Token,
-		0, // no single node_id
-		wsCfg,
-		o.onWSEvent,
-		o.onWSStatus,
-		nil, // per-node status is sent via machineNodePush
-	)
-
-	wsCtx, wsCancel := context.WithCancel(ctx)
-	o.wsMu.Lock()
-	o.ws = wsClient
-	o.wsCancel = wsCancel
-	o.wsMu.Unlock()
-	go wsClient.Run(wsCtx)
-
+	o.replaceWS(ctx, hs.WebSocket.WSURL)
 	nlog.Core().Info("machine: ws mux started")
 	return true
+}
+
+// wsDiscovery mirrors Node mode's WS rediscovery logic:
+//  1. When REST-only (ws == nil), periodically re-handshake to detect newly enabled WS.
+//  2. When WS has been disconnected longer than wsRediscoverAfter (default 10m),
+//     re-handshake to pick up a new ws_url, restart the WS mux, or fall back to
+//     REST-only if WS was disabled on the panel.
+func (o *Orchestrator) wsDiscovery(ctx context.Context) {
+	o.wsMu.RLock()
+	ws := o.ws
+	disconnectedAt := o.wsDisconnectAt
+	threshold := o.wsRediscoverAfter
+	o.wsMu.RUnlock()
+
+	if threshold <= 0 {
+		threshold = defaultWSRediscoverAfter
+	}
+
+	if ws == nil {
+		if o.tryStartWS(ctx) {
+			o.rediscover(ctx)
+		}
+		return
+	}
+
+	if ws.IsConnected() || disconnectedAt.IsZero() || time.Since(disconnectedAt) <= threshold {
+		return
+	}
+
+	nlog.Core().Info("machine: ws disconnected for too long, re-handshaking",
+		"disconnected_for", time.Since(disconnectedAt).Round(time.Second))
+	hs, err := o.client.Handshake()
+	if err != nil {
+		nlog.Core().Warn("machine: ws rediscovery handshake failed", "error", err)
+		return
+	}
+
+	if !hs.WebSocket.Enabled || hs.WebSocket.WSURL == "" {
+		nlog.Core().Info("machine: ws disabled by panel, switching to REST only")
+		o.stopWS()
+		o.rediscover(ctx)
+		return
+	}
+
+	nlog.Core().Info("machine: restarting ws mux after rediscovery", "url", hs.WebSocket.WSURL)
+	o.replaceWS(ctx, hs.WebSocket.WSURL)
+	o.rediscover(ctx)
 }
 
 // onWSEvent routes a WS event to the correct node's channel.
@@ -473,6 +545,24 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 // On reconnect, also trigger machine-level rediscovery so nodes removed or
 // disabled while the WS connection was down are reconciled immediately.
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
+	o.onWSStatusFor(nil, status)
+}
+
+// onWSStatusFor atomically verifies that client is still the active WS client
+// under wsMu before updating wsDisconnectAt and broadcasting connectivity state.
+func (o *Orchestrator) onWSStatusFor(client *panel.WSClient, status panel.WSStatusChange) {
+	o.wsMu.Lock()
+	if client != nil && o.ws != client {
+		o.wsMu.Unlock()
+		return
+	}
+	if status.Connected {
+		o.wsDisconnectAt = time.Time{}
+	} else if o.wsDisconnectAt.IsZero() {
+		o.wsDisconnectAt = time.Now()
+	}
+	o.wsMu.Unlock()
+
 	change := controlplane.StatusChange{Connected: status.Connected}
 	o.eventsMu.RLock()
 	for _, ch := range o.statuses {

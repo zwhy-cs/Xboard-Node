@@ -115,9 +115,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	x.ensureGeoData(nodeConfig)
 
 	effectiveCfg := x.cfg
-	if nodeConfig != nil && nodeConfig.KernelLogLevel != "" {
-		effectiveCfg.LogLevel = nodeConfig.KernelLogLevel
-	}
+	effectiveCfg.LogLevel = fixedXrayLogLevel
 
 	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
 	if err != nil {
@@ -232,9 +230,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 
 func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	effectiveCfg := x.cfg
-	if nodeConfig != nil && nodeConfig.KernelLogLevel != "" {
-		effectiveCfg.LogLevel = nodeConfig.KernelLogLevel
-	}
+	effectiveCfg.LogLevel = fixedXrayLogLevel
 	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
 	if err != nil {
 		return err
@@ -935,13 +931,16 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 	}
 }
 
-// closeOldImmediate synchronously shuts down an instance and resets its
-// dispatcher so the bound port is freed immediately for hot-reload and stop.
+// closeOldImmediate synchronously shuts down an instance, forcefully terminates
+// all tracked active connections on its dispatcher, and resets dispatcher state
+// so the bound port and old long-lived connections are released immediately on
+// hot-reload, rebuild fallback, and stop.
 func closeOldImmediate(inst *xrayCore.Instance, ld *LimitDispatcher) {
 	if inst != nil {
 		_ = inst.Close()
 	}
 	if ld != nil {
+		ld.CloseAll()
 		ld.ResetConns()
 	}
 }

@@ -1234,11 +1234,7 @@ confirm_uninstall() {
     if [ -f "$CONFIG_FILE" ]; then
         echo "  config:  ${CONFIG_FILE}"
     fi
-    discover_legacy_node_configs
-    local cfg
-    for cfg in ${LEGACY_CONFIGS[@]+"${LEGACY_CONFIGS[@]}"}; do
-        echo "  legacy-config: ${cfg}"
-    done
+    print_fallback_instances
 
     if [ "$YES" -eq 1 ]; then
         return
@@ -1259,16 +1255,20 @@ find_xboard_node_pids() {
         pid=$(basename "$pid_dir")
         [ "$pid" = "$$" ] && continue
         comm=$(cat "${pid_dir}/comm" 2>/dev/null || true)
-        if [ "$comm" = "$APP_NAME" ]; then
-            printf '%s\n' "$pid"
-            continue
-        fi
+        case "$comm" in
+            "$APP_NAME"|"$APP_NAME"-*)
+                printf '%s\n' "$pid"
+                continue
+                ;;
+        esac
         exe=$(readlink "${pid_dir}/exe" 2>/dev/null || true)
         exe="${exe% (deleted)}"
         base=$(basename "$exe" 2>/dev/null || true)
-        if [ "$base" = "$APP_NAME" ]; then
-            printf '%s\n' "$pid"
-        fi
+        case "$base" in
+            "$APP_NAME"|"$APP_NAME"-*)
+                printf '%s\n' "$pid"
+                ;;
+        esac
     done
 }
 
@@ -1296,6 +1296,16 @@ terminate_lingering_processes() {
         while IFS= read -r p; do
             [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
         done < <(find_xboard_node_pids)
+        waited=0
+        while [ "$waited" -lt 20 ]; do
+            local still
+            still=$(find_xboard_node_pids)
+            if [ -z "$still" ]; then
+                return
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
         return
     fi
 
@@ -1314,6 +1324,14 @@ terminate_lingering_processes() {
         waited=$((waited + 1))
     done
     pkill -KILL -x "$APP_NAME" >/dev/null 2>&1 || true
+    waited=0
+    while [ "$waited" -lt 20 ]; do
+        if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
 }
 
 verify_uninstall_clean() {
@@ -1663,11 +1681,8 @@ main() {
             ;;
         uninstall)
             check_root
-            if can_delegate_to_xbctl; then
-                local uargs=(uninstall)
-                [ "$YES" -eq 1 ] && uargs+=(--yes)
-                exec "$CLI_PATH" "${uargs[@]}"
-            fi
+            # Always run this script's own complete uninstall logic rather than delegating
+            # to an already-installed (potentially older) host xbctl binary.
             perform_uninstall
             exit 0
             ;;

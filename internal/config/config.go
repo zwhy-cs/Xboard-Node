@@ -478,7 +478,7 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 		c.Kernel.GeoDataDir = c.Kernel.ConfigDir
 	}
 	if c.Kernel.LogLevel == "" {
-		c.Kernel.LogLevel = "info"
+		c.Kernel.LogLevel = "warning"
 	}
 	if c.Log.Level == "" {
 		c.Log.Level = "info"

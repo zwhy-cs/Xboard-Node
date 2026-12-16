@@ -2,9 +2,11 @@ package machine
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -262,4 +264,174 @@ func TestReconcileNodesSendsPongOnNewNode(t *testing.T) {
 	release()
 	nodeCancel()
 	o.stopAll()
+}
+
+func TestWSDiscoveryRediscoversAfterLongDisconnect(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	ws2Connected := make(chan struct{}, 2)
+	ws2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(map[string]any{"event": "auth.success"})
+		select {
+		case ws2Connected <- struct{}{}:
+		default:
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer ws2Srv.Close()
+	ws2URL := "ws://" + strings.TrimPrefix(ws2Srv.URL, "http://")
+
+	var handshakeCalls atomic.Int32
+	var wsEnabled atomic.Bool
+	wsEnabled.Store(true)
+	var currentWSURL atomic.Value
+	currentWSURL.Store(ws2URL)
+
+	panelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/server/handshake":
+			handshakeCalls.Add(1)
+			urlStr, _ := currentWSURL.Load().(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"websocket": map[string]any{
+					"enabled": wsEnabled.Load(),
+					"ws_url":  urlStr,
+				},
+			})
+		case "/api/v2/server/machine/nodes":
+			_, _ = w.Write([]byte(`{"nodes":[],"base_config":{"push_interval":60,"pull_interval":60}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer panelSrv.Close()
+
+	o := New(&config.Config{
+		Panel:   config.PanelConfig{URL: panelSrv.URL},
+		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
+		Kernel:  config.KernelConfig{Type: "xray"},
+	})
+	o.wsRediscoverAfter = 50 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		o.stopAll()
+	}()
+
+	// Attach a disconnected stale WS client pointing to an unreachable URL.
+	o.replaceWS(ctx, "ws://127.0.0.1:1")
+	o.wsMu.Lock()
+	o.wsDisconnectAt = time.Now()
+	o.wsMu.Unlock()
+
+	// Before threshold: must NOT re-handshake.
+	o.wsDiscovery(ctx)
+	if got := handshakeCalls.Load(); got != 0 {
+		t.Fatalf("handshakeCalls before threshold = %d, want 0", got)
+	}
+
+	// After threshold: must re-handshake and switch to the new ws2URL.
+	o.wsMu.Lock()
+	o.wsDisconnectAt = time.Now().Add(-time.Second)
+	o.wsMu.Unlock()
+
+	o.wsDiscovery(ctx)
+	if got := handshakeCalls.Load(); got != 1 {
+		t.Fatalf("handshakeCalls after long disconnect = %d, want 1", got)
+	}
+	select {
+	case <-ws2Connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected machine orchestrator to reconnect to rediscovered ws_url")
+	}
+
+	// Simulate long disconnect again while panel disables WS -> switch to REST-only.
+	wsEnabled.Store(false)
+	o.stopWS()
+	o.replaceWS(ctx, "ws://127.0.0.1:1")
+	o.wsMu.Lock()
+	o.wsDisconnectAt = time.Now().Add(-time.Second)
+	o.wsMu.Unlock()
+
+	o.wsDiscovery(ctx)
+	if got := handshakeCalls.Load(); got != 2 {
+		t.Fatalf("handshakeCalls when disabling ws = %d, want 2", got)
+	}
+	if o.getWS() != nil {
+		t.Fatal("expected ws client to be cleared after panel disabled WS")
+	}
+}
+
+func TestOnWSStatusForIgnoresStaleClient(t *testing.T) {
+	o := newTestOrchestrator()
+	statusCh := make(chan controlplane.StatusChange, 4)
+	o.registerNode(1, statusCh)
+
+	staleWS := panel.NewWSClient("ws://127.0.0.1:1", "tok", 0, panel.WSClientConfig{MachineID: 1}, nil, nil, nil)
+	activeWS := panel.NewWSClient("ws://127.0.0.1:2", "tok", 0, panel.WSClientConfig{MachineID: 1}, nil, nil, nil)
+
+	o.wsMu.Lock()
+	o.ws = activeWS
+	o.wsDisconnectAt = time.Time{}
+	o.wsMu.Unlock()
+
+	// Stale disconnect must not dirty activeWS's wsDisconnectAt or broadcast.
+	o.onWSStatusFor(staleWS, panel.WSStatusChange{Connected: false})
+	o.wsMu.RLock()
+	discAt := o.wsDisconnectAt
+	o.wsMu.RUnlock()
+	if !discAt.IsZero() {
+		t.Fatalf("stale disconnect polluted wsDisconnectAt: %v", discAt)
+	}
+	select {
+	case st := <-statusCh:
+		t.Fatalf("unexpected status broadcast from stale WS client: %+v", st)
+	default:
+	}
+
+	// Stale reconnect must not broadcast or trigger rediscovery.
+	o.onWSStatusFor(staleWS, panel.WSStatusChange{Connected: true})
+	select {
+	case <-o.rediscoverCh:
+		t.Fatal("unexpected rediscover trigger from stale WS client")
+	default:
+	}
+
+	// Active disconnect updates wsDisconnectAt and broadcasts.
+	o.onWSStatusFor(activeWS, panel.WSStatusChange{Connected: false})
+	o.wsMu.RLock()
+	discAt = o.wsDisconnectAt
+	o.wsMu.RUnlock()
+	if discAt.IsZero() {
+		t.Fatal("expected active WS disconnect to record wsDisconnectAt")
+	}
+	select {
+	case st := <-statusCh:
+		if st.Connected {
+			t.Fatal("expected Connected=false broadcast for active WS client")
+		}
+	default:
+		t.Fatal("expected status broadcast for active WS client")
+	}
+
+	// After stopWS() clears o.ws to nil, callbacks from former activeWS must be ignored.
+	o.stopWS()
+	o.onWSStatusFor(activeWS, panel.WSStatusChange{Connected: false})
+	o.wsMu.RLock()
+	discAt = o.wsDisconnectAt
+	o.wsMu.RUnlock()
+	if !discAt.IsZero() {
+		t.Fatalf("callback after stopWS polluted wsDisconnectAt: %v", discAt)
+	}
 }

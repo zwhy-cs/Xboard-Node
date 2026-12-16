@@ -16,11 +16,20 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
+const fixedXrayLogLevel = "warning"
+
 // fixedDNSConfig returns the enforced IPv4-only DNS configuration using
-// Google Public DNS (8.8.8.8, 8.8.4.4).
+// Google DoH (DOHL local mode via IPv4 endpoints so DoH bypasses routing,
+// never depends on host /etc/resolv.conf, and has no self-resolution loop).
 func fixedDNSConfig() M {
 	return M{
-		"servers":       []string{"8.8.8.8", "8.8.4.4"},
+		"hosts": M{
+			"dns.google": []string{"8.8.8.8", "8.8.4.4"},
+		},
+		"servers": []string{
+			"https+local://8.8.8.8/dns-query",
+			"https+local://8.8.4.4/dns-query",
+		},
 		"queryStrategy": "UseIPv4",
 	}
 }
@@ -30,8 +39,8 @@ func fixedDNSConfig() M {
 // = "ForceIPv4" (the upstream xray-core v26.11+ canonical setting, which also
 // drives freedom's FullCone UDP PacketWriter via resolveStrategy) and strips
 // deprecated freedom settings-level domainStrategy/targetStrategy so all
-// outbound traffic strictly resolves IPv4 through the fixed Xray DNS
-// (8.8.8.8, 8.8.4.4).
+// outbound traffic strictly resolves IPv4 through the fixed Google DoH DNS
+// (https+local://8.8.8.8/dns-query, https+local://8.8.4.4/dns-query).
 func enforceOutboundsIPv4(outbounds []M) {
 	for _, ob := range outbounds {
 		proto := strings.ToLower(strings.TrimSpace(fmt.Sprint(ob["protocol"])))
@@ -260,7 +269,7 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.
 // Merge strategy:
-//   - dns: ignored (fixed globally to IPv4-only 8.8.8.8 / 8.8.4.4)
+//   - dns: ignored (fixed globally to IPv4-only Google DoH)
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
 //   - other top-level keys (api, transport, etc.): custom overrides
@@ -275,9 +284,9 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		return
 	}
 
-	// dns is enforced globally (IPv4-only, 8.8.8.8 / 8.8.4.4); ignore overrides.
+	// dns is enforced globally (IPv4-only, Google DoH); ignore overrides.
 	if _, ok := custom["dns"]; ok {
-		nlog.Core().Warn("custom xray config dns block ignored: DNS is fixed to IPv4-only (8.8.8.8, 8.8.4.4)")
+		nlog.Core().Warn("custom xray config dns block ignored: DNS is fixed to IPv4-only Google DoH (https+local://8.8.8.8/dns-query, https+local://8.8.4.4/dns-query)")
 	}
 
 	// outbounds — append deep-cloned custom entries
@@ -334,21 +343,10 @@ func mergeCustomXrayRouting(cfg M, customRouting map[string]any) {
 	}
 }
 
-func xrayLogLevel(level string) string {
-	switch strings.ToLower(strings.TrimSpace(level)) {
-	case "trace", "debug":
-		return "debug"
-	case "info":
-		return "info"
-	case "warn", "warning":
-		return "warning"
-	case "error", "fatal", "panic":
-		return "error"
-	case "none":
-		return "none"
-	default:
-		return "warning"
-	}
+// xrayLogLevel always enforces "warning" for xray-core runtime logging so
+// neither local config nor panel overrides can alter xray verbosity.
+func xrayLogLevel(_ string) string {
+	return fixedXrayLogLevel
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec) (M, error) {

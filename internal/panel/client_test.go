@@ -437,3 +437,55 @@ func TestClient_ETagGenerationPreventsStaleOverwriteOnReset(t *testing.T) {
 		}
 	})
 }
+
+func TestResetConfigETagAndResetUserETagIndependent(t *testing.T) {
+	var configIfNoneMatch, userIfNoneMatch string
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/server/config":
+			configIfNoneMatch = r.Header.Get("If-None-Match")
+			w.Header().Set("ETag", `"cfg-v1"`)
+			_ = json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks", ServerPort: 8388})
+		case "/api/v2/server/user":
+			userIfNoneMatch = r.Header.Get("If-None-Match")
+			w.Header().Set("ETag", `"usr-v1"`)
+			_ = json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}})
+		}
+	})
+	defer ts.Close()
+
+	if _, err := client.GetConfig(); err != nil {
+		t.Fatalf("initial GetConfig: %v", err)
+	}
+	if _, err := client.GetUsers(); err != nil {
+		t.Fatalf("initial GetUsers: %v", err)
+	}
+
+	client.ResetConfigETag()
+	if _, err := client.GetConfig(); err != nil {
+		t.Fatalf("GetConfig after ResetConfigETag: %v", err)
+	}
+	if _, err := client.GetUsers(); err != nil {
+		t.Fatalf("GetUsers after ResetConfigETag: %v", err)
+	}
+	if configIfNoneMatch != "" {
+		t.Fatalf("config If-None-Match = %q, want empty after ResetConfigETag", configIfNoneMatch)
+	}
+	if userIfNoneMatch != `"usr-v1"` {
+		t.Fatalf("user If-None-Match = %q, want \"usr-v1\"", userIfNoneMatch)
+	}
+
+	client.ResetUserETag()
+	if _, err := client.GetConfig(); err != nil {
+		t.Fatalf("GetConfig after ResetUserETag: %v", err)
+	}
+	if _, err := client.GetUsers(); err != nil {
+		t.Fatalf("GetUsers after ResetUserETag: %v", err)
+	}
+	if configIfNoneMatch != `"cfg-v1"` {
+		t.Fatalf("config If-None-Match = %q, want \"cfg-v1\"", configIfNoneMatch)
+	}
+	if userIfNoneMatch != "" {
+		t.Fatalf("user If-None-Match = %q, want empty after ResetUserETag", userIfNoneMatch)
+	}
+}

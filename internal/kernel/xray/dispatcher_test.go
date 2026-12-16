@@ -654,3 +654,69 @@ func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *test
 		t.Fatal("expected si.Conn.Close() on unlimited CloseUser")
 	}
 }
+
+func TestLimitDispatcher_CloseAllAndResetConnsInterruptAllActiveConnections(t *testing.T) {
+	t.Run("CloseAll interrupts all users across TCP and UDP connections", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.UpdateLimitsWithUUID(
+			map[string]int{userEmail(1): 1, userEmail(2): 2},
+			map[string]string{userEmail(1): "u1", userEmail(2): "u2"},
+			nil,
+			nil,
+		)
+
+		r1, w1 := &interruptTrackingReader{}, &interruptTrackingWriter{}
+		c1 := &mockCloseConn{}
+		ctx1, cancel1 := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.1.1.1"), 10001),
+			User:   &protocol.MemoryUser{Email: userEmail(1)},
+			Conn:   c1,
+		}))
+		ld.trackLinkWithCancel(&transport.Link{Reader: r1, Writer: w1}, userEmail(1), "1.1.1.1", true, nil, ctx1, cancel1)
+
+		r2, w2 := &interruptTrackingReader{}, &interruptTrackingWriter{}
+		ctx2, cancel2 := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.UDPDestination(net.ParseAddress("2.2.2.2"), 10002),
+			User:   &protocol.MemoryUser{Email: userEmail(2)},
+		}))
+		ld.trackLinkWithCancel(&transport.Link{Reader: r2, Writer: w2}, userEmail(2), "2.2.2.2", false, nil, ctx2, cancel2)
+
+		if closed := ld.CloseAll(); closed != 2 {
+			t.Fatalf("CloseAll() = %d, want 2", closed)
+		}
+		if !r1.interrupted.Load() || !w1.interrupted.Load() || !c1.closed.Load() || ctx1.Err() == nil {
+			t.Fatal("expected user 1 TCP connection to be fully interrupted on CloseAll")
+		}
+		if !r2.interrupted.Load() || !w2.interrupted.Load() || ctx2.Err() == nil {
+			t.Fatal("expected user 2 UDP connection to be fully interrupted on CloseAll")
+		}
+		if got := ld.connCount.Load(); got != 0 {
+			t.Fatalf("connCount after CloseAll = %d, want 0", got)
+		}
+		// Calling CloseAll a second time is a safe no-op.
+		if closed := ld.CloseAll(); closed != 0 {
+			t.Fatalf("second CloseAll() = %d, want 0", closed)
+		}
+	})
+
+	t.Run("ResetConns interrupts tracked connections before clearing state", func(t *testing.T) {
+		ld := newTestDispatcher()
+		r, w := &interruptTrackingReader{}, &interruptTrackingWriter{}
+		c := &mockCloseConn{}
+		ctx, cancel := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("3.3.3.3"), 10003),
+			User:   &protocol.MemoryUser{Email: userEmail(3)},
+			Conn:   c,
+		}))
+		ld.trackLinkWithCancel(&transport.Link{Reader: r, Writer: w}, userEmail(3), "3.3.3.3", true, nil, ctx, cancel)
+
+		ld.ResetConns()
+
+		if !r.interrupted.Load() || !w.interrupted.Load() || !c.closed.Load() || ctx.Err() == nil {
+			t.Fatal("expected ResetConns to interrupt tracked active connection")
+		}
+		if got := ld.connCount.Load(); got != 0 {
+			t.Fatalf("connCount after ResetConns = %d, want 0", got)
+		}
+	})
+}

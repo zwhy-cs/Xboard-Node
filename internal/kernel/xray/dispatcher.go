@@ -542,7 +542,35 @@ func mbpsToRate(mbps int) (bytesPerSec, burst int) {
 	return bytesPerSec, burst
 }
 
+// CloseAll immediately interrupts all currently tracked active connections
+// across all users and returns the number of connections interrupted.
+func (d *LimitDispatcher) CloseAll() int {
+	d.activeConnsMu.Lock()
+	if len(d.activeConns) == 0 {
+		d.activeConnsMu.Unlock()
+		return 0
+	}
+	var kicks []func()
+	for _, conns := range d.activeConns {
+		for _, fn := range conns {
+			kicks = append(kicks, fn)
+		}
+	}
+	d.activeConns = make(map[string]map[uint64]func())
+	d.activeConnsMu.Unlock()
+
+	for _, fn := range kicks {
+		fn()
+	}
+	return len(kicks)
+}
+
 func (d *LimitDispatcher) ResetConns() {
+	// Terminate any remaining tracked active connections before clearing
+	// connection counters and IP maps so hot-reloads/stops never orphan
+	// long-lived TCP/UDP sessions.
+	d.CloseAll()
+
 	d.mu.Lock()
 	d.limitedIPs = make(map[string]map[string]int)
 	d.mu.Unlock()

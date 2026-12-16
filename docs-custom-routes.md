@@ -1,8 +1,9 @@
 # Custom Routes
 
 > **Default Behavior**:
+> - **Target OS & Kernel**: Debian 12 (`systemd`) native binary deployment (no Docker); upstream `xtls/xray-core` with log level fixed to `warning`.
 > - **Default routing**: When no explicit route rules are configured, Xboard-Node emits Xray's official default routing configuration (`"domainStrategy": "AsIs"`, `"rules": []`), sending all traffic to the default `direct` outbound without extra built-in blocking or sniffing overhead.
-> - **Fixed DNS**: DNS is strictly locked to IPv4-only (`8.8.8.8`, `8.8.4.4`, `queryStrategy: "UseIPv4"`, outbound `ForceIPv4`) and cannot be overridden by route or custom config settings.
+> - **Fixed DNS**: DNS is strictly locked to IPv4-only Google DoH (`https+local://8.8.8.8/dns-query`, `https+local://8.8.4.4/dns-query`, `queryStrategy: "UseIPv4"`, outbound `ForceIPv4`) and cannot be overridden by route or custom config settings.
 > - **Inbound protocols**: Only **VLESS REALITY** and **Shadowsocks** inbound nodes are supported.
 
 This document describes optional routing overrides when panel routes or local `kernel.custom_route` rules are explicitly configured.

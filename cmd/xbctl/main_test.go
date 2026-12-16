@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,7 +46,7 @@ func TestWriteRootConfigPreservesTopLevelSharedSettings(t *testing.T) {
 			HealthPort: 65530,
 			Kernel: config.KernelConfig{
 				Type:           "xray",
-				LogLevel:       "info",
+				LogLevel:       "warning",
 				GeoDataDir:     "/var/lib/xboard-node/geo",
 				CustomConfig:   "/etc/xboard-node/custom.json",
 				CustomRoute:    []map[string]any{{"type": "field", "outboundTag": "block"}},
@@ -354,7 +356,7 @@ func TestDiscoverLegacyNodeConfigs(t *testing.T) {
 	}
 }
 
-func TestRunConfigInitAvoidsHealthPortConflictAndDefaultsInfo(t *testing.T) {
+func TestRunConfigInitAvoidsHealthPortConflictAndDefaultsWarning(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yml")
 	credPath := filepath.Join(dir, "credentials.env")
@@ -408,8 +410,8 @@ func TestRunConfigInitAvoidsHealthPortConflictAndDefaultsInfo(t *testing.T) {
 	if root.Instances[0].Panel.NodeType != "vless" {
 		t.Fatalf("NodeType = %q, want vless", root.Instances[0].Panel.NodeType)
 	}
-	if root.Instances[0].Kernel.LogLevel != "info" || root.Instances[1].Kernel.LogLevel != "info" {
-		t.Fatalf("Kernel.LogLevel = (%q, %q), want (info, info)", root.Instances[0].Kernel.LogLevel, root.Instances[1].Kernel.LogLevel)
+	if root.Instances[0].Kernel.LogLevel != "warning" || root.Instances[1].Kernel.LogLevel != "warning" {
+		t.Fatalf("Kernel.LogLevel = (%q, %q), want (warning, warning)", root.Instances[0].Kernel.LogLevel, root.Instances[1].Kernel.LogLevel)
 	}
 }
 
@@ -681,5 +683,112 @@ func TestIsSafeSelfExecutablePath(t *testing.T) {
 	}
 	if isSafeSelfExecutablePath("xbctl") {
 		t.Error("expected relative path to be rejected")
+	}
+}
+
+func TestIsXboardNodeProcess(t *testing.T) {
+	matchedCases := []struct {
+		comm string
+		exe  string
+	}{
+		{comm: "xboard-node\n", exe: ""},
+		{comm: "xboard-node-lin\n", exe: ""},
+		{comm: "other", exe: "/usr/local/bin/xboard-node"},
+		{comm: "other", exe: "/usr/local/bin/xboard-node (deleted)"},
+		{comm: "other", exe: "/tmp/xboard-node-linux-amd64"},
+		{comm: "other", exe: "/opt/xboard-node-linux-arm64 (deleted)"},
+	}
+	for _, tc := range matchedCases {
+		if !isXboardNodeProcess(tc.comm, tc.exe) {
+			t.Errorf("isXboardNodeProcess(%q, %q) = false, want true", tc.comm, tc.exe)
+		}
+	}
+
+	unmatchedCases := []struct {
+		comm string
+		exe  string
+	}{
+		{comm: "", exe: ""},
+		{comm: "xbctl", exe: "/usr/local/bin/xbctl"},
+		{comm: "nginx", exe: "/usr/sbin/nginx"},
+		{comm: "xboard", exe: "/usr/local/bin/xboard"},
+	}
+	for _, tc := range unmatchedCases {
+		if isXboardNodeProcess(tc.comm, tc.exe) {
+			t.Errorf("isXboardNodeProcess(%q, %q) = true, want false", tc.comm, tc.exe)
+		}
+	}
+}
+
+func TestPromptUninstallConfirmation_NonTTYFallbackAndError(t *testing.T) {
+	dir := t.TempDir()
+
+	// Non-TTY stdin without /dev/tty must return an explicit error instead of
+	// silently treating EOF as user cancellation.
+	emptyPipe, err := os.CreateTemp(dir, "empty-stdin-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emptyPipe.Close()
+
+	var out bytes.Buffer
+	confirmed, err := promptUninstallConfirmation(emptyPipe, func() (*os.File, error) {
+		return nil, os.ErrNotExist
+	}, &out)
+	if !errors.Is(err, errNoInteractiveTTY) {
+		t.Fatalf("expected errNoInteractiveTTY when no TTY available, got confirmed=%v err=%v", confirmed, err)
+	}
+	if confirmed {
+		t.Fatal("expected confirmed=false on errNoInteractiveTTY")
+	}
+
+	// Non-TTY stdin WITH /dev/tty fallback returning "y\n" must confirm.
+	ttyYesPath := filepath.Join(dir, "tty-yes")
+	if err := os.WriteFile(ttyYesPath, []byte("y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	confirmed, err = promptUninstallConfirmation(emptyPipe, func() (*os.File, error) {
+		return os.Open(ttyYesPath)
+	}, &out)
+	if err != nil {
+		t.Fatalf("unexpected error with tty fallback (yes): %v", err)
+	}
+	if !confirmed {
+		t.Fatal("expected confirmed=true when fallback tty returns 'y'")
+	}
+
+	// Non-TTY stdin WITH /dev/tty fallback returning "n\n" must cleanly cancel.
+	ttyNoPath := filepath.Join(dir, "tty-no")
+	if err := os.WriteFile(ttyNoPath, []byte("n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	confirmed, err = promptUninstallConfirmation(emptyPipe, func() (*os.File, error) {
+		return os.Open(ttyNoPath)
+	}, &out)
+	if err != nil {
+		t.Fatalf("unexpected error with tty fallback (no): %v", err)
+	}
+	if confirmed {
+		t.Fatal("expected confirmed=false when fallback tty returns 'n'")
+	}
+}
+
+func TestRunMenuFrom_ReadsExitCleanly(t *testing.T) {
+	var out bytes.Buffer
+	if err := runMenuFrom(strings.NewReader("0\n"), &out); err != nil {
+		t.Fatalf("runMenuFrom(0) error = %v", err)
+	}
+	menuText := out.String()
+	for _, want := range []string{
+		"1. 查看当前 Xboard-Node 状态及最新 xray 日志",
+		"2. 彻底完全删除 Xboard-Node",
+		"3. 重启 Xboard-Node",
+		"0. 退出",
+	} {
+		if !strings.Contains(menuText, want) {
+			t.Errorf("menu output missing %q:\n%s", want, menuText)
+		}
 	}
 }

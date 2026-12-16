@@ -14,7 +14,9 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	xrayCore "github.com/xtls/xray-core/core"
 	xraystats "github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
@@ -980,5 +982,31 @@ func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
 				t.Fatalf("expected LimitDispatcher to accept new credentials, got %v", err)
 			}
 		})
+	}
+}
+
+func TestCloseOldImmediateInterruptsActiveConnections(t *testing.T) {
+	ld := newTestDispatcher()
+	r1, w1 := &interruptTrackingReader{}, &interruptTrackingWriter{}
+	r2, w2 := &interruptTrackingReader{}, &interruptTrackingWriter{}
+	c1 := &mockCloseConn{}
+	ctx1 := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: net.TCPDestination(net.ParseAddress("10.0.0.1"), 50001),
+		User:   &protocol.MemoryUser{Email: userEmail(1)},
+		Conn:   c1,
+	})
+	ld.trackLink(&transport.Link{Reader: r1, Writer: w1}, userEmail(1), "10.0.0.1", true, nil, ctx1)
+	ld.trackLink(&transport.Link{Reader: r2, Writer: w2}, userEmail(2), "10.0.0.2", false, nil, context.Background())
+
+	closeOldImmediate(nil, ld)
+
+	if !r1.interrupted.Load() || !w1.interrupted.Load() || !c1.closed.Load() {
+		t.Fatal("expected closeOldImmediate to interrupt user 1 active TCP connection")
+	}
+	if !r2.interrupted.Load() || !w2.interrupted.Load() {
+		t.Fatal("expected closeOldImmediate to interrupt user 2 active UDP connection")
+	}
+	if got := ld.connCount.Load(); got != 0 {
+		t.Fatalf("connCount after closeOldImmediate = %d, want 0", got)
 	}
 }

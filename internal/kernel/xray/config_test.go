@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	stdnet "net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,7 +13,11 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
+	appDns "github.com/xtls/xray-core/app/dns"
+	appLog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
+	appRouter "github.com/xtls/xray-core/app/router"
+	xrayLog "github.com/xtls/xray-core/common/log"
 	xrayCore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
@@ -377,22 +382,25 @@ func TestBuildRouting_StructuredCustomRulesRemainFirst(t *testing.T) {
 }
 
 func TestBuildConfig_LogLevel(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"debug", "debug"},
-		{"info", "info"},
-		{"warn", "warning"},
-		{"error", "error"},
-		{"", "warning"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			result := xrayLogLevel(tc.input)
-			if result != tc.expected {
-				t.Errorf("xrayLogLevel(%q) = %q, want %q", tc.input, result, tc.expected)
+	inputs := []string{"debug", "info", "warn", "warning", "error", "none", ""}
+	for _, in := range inputs {
+		t.Run("input_"+in, func(t *testing.T) {
+			if got := xrayLogLevel(in); got != "warning" {
+				t.Errorf("xrayLogLevel(%q) = %q, want warning", in, got)
+			}
+			nc := panel.NodeConfig{
+				Protocol:       "shadowsocks",
+				ServerPort:     8388,
+				Cipher:         "aes-128-gcm",
+				KernelLogLevel: in,
+			}
+			cfg := buildConfig(config.KernelConfig{Type: "xray", LogLevel: in}, testNodeSpec(&nc), testUsers)
+			logCfg := cfg["log"].(M)
+			if logCfg["loglevel"] != "warning" {
+				t.Errorf("buildConfig(LogLevel=%q) log.loglevel = %v, want warning", in, logCfg["loglevel"])
+			}
+			if logCfg["error"] != "" || logCfg["access"] != "" {
+				t.Errorf("buildConfig log console outputs = (error=%v, access=%v), want (\"\", \"\")", logCfg["error"], logCfg["access"])
 			}
 		})
 	}
@@ -608,8 +616,18 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 		t.Fatalf("dns.queryStrategy = %v, want UseIPv4", dnsCfg["queryStrategy"])
 	}
 	servers, ok := dnsCfg["servers"].([]string)
-	if !ok || len(servers) != 2 || servers[0] != "8.8.8.8" || servers[1] != "8.8.4.4" {
-		t.Fatalf("dns.servers = %v, want [8.8.8.8 8.8.4.4]", dnsCfg["servers"])
+	if !ok || len(servers) != 2 ||
+		servers[0] != "https+local://8.8.8.8/dns-query" ||
+		servers[1] != "https+local://8.8.4.4/dns-query" {
+		t.Fatalf("dns.servers = %v, want [https+local://8.8.8.8/dns-query https+local://8.8.4.4/dns-query]", dnsCfg["servers"])
+	}
+	hosts, ok := dnsCfg["hosts"].(M)
+	if !ok {
+		t.Fatalf("missing dns.hosts in config: %v", dnsCfg)
+	}
+	googleHosts, ok := hosts["dns.google"].([]string)
+	if !ok || len(googleHosts) != 2 || googleHosts[0] != "8.8.8.8" || googleHosts[1] != "8.8.4.4" {
+		t.Fatalf("dns.hosts[dns.google] = %v, want [8.8.8.8 8.8.4.4]", hosts["dns.google"])
 	}
 
 	outbounds := cfg["outbounds"].([]M)
@@ -1068,4 +1086,93 @@ func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
 	if panelOutboundSettings["domainStrategy"] != "UseIPv6" {
 		t.Fatalf("panel CustomOutbounds.Settings was mutated in-place: %+v", panelOutboundSettings)
 	}
+}
+
+func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
+	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	nc := panel.NodeConfig{
+		Protocol:       "vless",
+		ServerPort:     14460,
+		Network:        "tcp",
+		TLS:            2,
+		Flow:           "xtls-rprx-vision",
+		KernelLogLevel: "debug", // must be ignored; xray loglevel stays warning
+		TLSSettings: map[string]interface{}{
+			"private_key": validPK,
+			"server_name": "www.example.com",
+		},
+	}
+
+	cfg, err := buildConfigValidated(config.KernelConfig{Type: "xray", LogLevel: "info"}, testNodeSpec(&nc), testUsers)
+	if err != nil {
+		t.Fatalf("buildConfigValidated: %v", err)
+	}
+
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	jsonCfg, err := serial.DecodeJSONConfig(bytes.NewReader(rawJSON))
+	if err != nil {
+		t.Fatalf("serial.DecodeJSONConfig failed: %v", err)
+	}
+	pbCfg, err := jsonCfg.Build()
+	if err != nil {
+		t.Fatalf("conf.Config.Build() failed for Google DoH + UseIPv4 config: %v", err)
+	}
+
+	var (
+		checkedDNS    bool
+		checkedRouter bool
+		checkedLog    bool
+	)
+	for _, app := range pbCfg.App {
+		inst, err := app.GetInstance()
+		if err != nil {
+			t.Fatalf("app.GetInstance(): %v", err)
+		}
+		switch c := inst.(type) {
+		case *appDns.Config:
+			checkedDNS = true
+			if c.QueryStrategy != appDns.QueryStrategy_USE_IP4 {
+				t.Fatalf("dns.QueryStrategy = %v, want USE_IP4", c.QueryStrategy)
+			}
+			if len(c.NameServer) != 2 ||
+				c.NameServer[0].Address.Address.GetDomain() != "https+local://8.8.8.8/dns-query" ||
+				c.NameServer[1].Address.Address.GetDomain() != "https+local://8.8.4.4/dns-query" {
+				t.Fatalf("unexpected built DNS nameservers: %+v", c.NameServer)
+			}
+			if len(c.StaticHosts) != 1 || len(c.StaticHosts[0].Ip) != 2 ||
+				stdnet.IP(c.StaticHosts[0].Ip[0]).String() != "8.8.8.8" ||
+				stdnet.IP(c.StaticHosts[0].Ip[1]).String() != "8.8.4.4" {
+				t.Fatalf("unexpected built DNS static hosts: %+v", c.StaticHosts)
+			}
+		case *appRouter.Config:
+			checkedRouter = true
+			if c.DomainStrategy != appRouter.Config_AsIs {
+				t.Fatalf("router.DomainStrategy = %v, want AsIs", c.DomainStrategy)
+			}
+			if len(c.Rule) != 0 {
+				t.Fatalf("router.Rule len = %d, want 0 (xray official default)", len(c.Rule))
+			}
+		case *appLog.Config:
+			checkedLog = true
+			if c.ErrorLogLevel != xrayLog.Severity_Warning {
+				t.Fatalf("log.ErrorLogLevel = %v, want Severity_Warning", c.ErrorLogLevel)
+			}
+			if c.ErrorLogType != appLog.LogType_Console || c.AccessLogType != appLog.LogType_Console {
+				t.Fatalf("log types = (err=%v, acc=%v), want Console", c.ErrorLogType, c.AccessLogType)
+			}
+		}
+	}
+	if !checkedDNS || !checkedRouter || !checkedLog {
+		t.Fatalf("missing built xray apps: dns=%v router=%v log=%v", checkedDNS, checkedRouter, checkedLog)
+	}
+
+	xrayInst, err := xrayCore.New(pbCfg)
+	if err != nil {
+		t.Fatalf("xrayCore.New(Google DoH + UseIPv4) failed: %v", err)
+	}
+	_ = xrayInst.Close()
 }

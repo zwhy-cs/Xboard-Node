@@ -9,7 +9,7 @@
 #   node_id: 1
 # kernel:
 #   type: "xray"
-#   log_level: "info"
+#   log_level: "warning"
 # log:
 #   level: "info"
 
@@ -21,14 +21,14 @@
 #   token: "your-machine-token"
 # kernel:
 #   type: "xray"
-#   log_level: "info"
+#   log_level: "warning"
 # log:
 #   level: "info"
 
 # ── Multiple instances ──
 # kernel:
 #   type: "xray"
-#   log_level: "info"
+#   log_level: "warning"
 # log:
 #   level: "info"        # process-wide global log level
 # instances:
@@ -42,4 +42,4 @@
 #       machine_id: 2
 #       token: "machine-token-2"
 #     kernel:
-#       log_level: "warn"  # optional per-instance xray log level override
+#       log_level: "warning"  # xray kernel log level is fixed to "warning"

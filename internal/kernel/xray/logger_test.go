@@ -84,8 +84,8 @@ func TestManagedXrayLogger_SurvivesMultiInstanceCloseAndFailedReload(t *testing.
 	defer instA.Close()
 	instB := mustBuildXrayInstance(t, "debug", 14444)
 
-	if got := xrayLog.GetSeverity(); got != xrayLog.Severity_Debug {
-		t.Fatalf("severity with info+debug active = %v, want Debug", got)
+	if got := xrayLog.GetSeverity(); got != xrayLog.Severity_Warning {
+		t.Fatalf("severity with fixed warning loglevel = %v, want Warning", got)
 	}
 
 	// Simulate Machine mode stopping node B or closing a failed reload candidate.
@@ -94,18 +94,18 @@ func TestManagedXrayLogger_SurvivesMultiInstanceCloseAndFailedReload(t *testing.
 		t.Fatalf("instB.Close() error = %v", err)
 	}
 
-	if got := xrayLog.GetSeverity(); got != xrayLog.Severity_Info {
-		t.Fatalf("severity after closing debug instance = %v, want Info", got)
+	if got := xrayLog.GetSeverity(); got != xrayLog.Severity_Warning {
+		t.Fatalf("severity after closing second instance = %v, want Warning", got)
 	}
 
 	buf.Reset()
 	xrayLog.Record(&xrayLog.GeneralMessage{
-		Severity: xrayLog.Severity_Info,
+		Severity: xrayLog.Severity_Warning,
 		Content:  "node-a-still-logging",
 	})
 	xrayLog.Record(&xrayLog.GeneralMessage{
-		Severity: xrayLog.Severity_Debug,
-		Content:  "should-be-filtered-at-info",
+		Severity: xrayLog.Severity_Info,
+		Content:  "should-be-filtered-at-warning",
 	})
 	xrayLog.Record(&xrayLog.AccessMessage{
 		From:   "1.2.3.4:1234",
@@ -116,10 +116,10 @@ func TestManagedXrayLogger_SurvivesMultiInstanceCloseAndFailedReload(t *testing.
 
 	out := buf.String()
 	if !strings.Contains(out, "node-a-still-logging") {
-		t.Fatalf("expected Info log to remain active after closing another instance, got %q", out)
+		t.Fatalf("expected Warning log to remain active after closing another instance, got %q", out)
 	}
-	if strings.Contains(out, "should-be-filtered-at-info") {
-		t.Fatalf("expected Debug log to be filtered when only Info instance remains, got %q", out)
+	if strings.Contains(out, "should-be-filtered-at-warning") {
+		t.Fatalf("expected Info log to be filtered when xray loglevel is fixed to warning, got %q", out)
 	}
 	if !strings.Contains(out, "example.com:443") {
 		t.Fatalf("expected AccessMessage to remain active, got %q", out)

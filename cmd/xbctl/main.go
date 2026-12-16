@@ -158,8 +158,10 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			return runMenu()
+		in, cleanup, err := openInteractiveInput(os.Stdin, defaultOpenTTY)
+		if err == nil {
+			defer cleanup()
+			return runMenuFrom(in, os.Stdout)
 		}
 		printUsage()
 		return nil
@@ -211,14 +213,59 @@ func dispatchMenuChoice(choice string, onStatus, onUninstall, onRestart func() e
 	}
 }
 
-func runMenu() error {
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("Xboard-Node 管理菜单:")
-	fmt.Println("  1. 查看当前 Xboard-Node 状态及最新 xray 日志")
-	fmt.Println("  2. 彻底完全删除 Xboard-Node")
-	fmt.Println("  3. 重启 Xboard-Node")
-	fmt.Println("  0. 退出")
-	fmt.Print("请选择 [0-3]: ")
+var errNoInteractiveTTY = errors.New("当前非交互式终端且无可用 TTY，请使用 --yes 参数确认")
+
+func defaultOpenTTY() (*os.File, error) {
+	return os.Open("/dev/tty")
+}
+
+func openInteractiveInput(stdin *os.File, openTTY func() (*os.File, error)) (io.Reader, func(), error) {
+	if stdin != nil && term.IsTerminal(int(stdin.Fd())) {
+		return stdin, func() {}, nil
+	}
+	if openTTY != nil {
+		tty, err := openTTY()
+		if err == nil && tty != nil {
+			return tty, func() { _ = tty.Close() }, nil
+		}
+	}
+	return nil, nil, errNoInteractiveTTY
+}
+
+func promptUninstallConfirmation(stdin *os.File, openTTY func() (*os.File, error), out io.Writer) (bool, error) {
+	in, cleanup, err := openInteractiveInput(stdin, openTTY)
+	if err != nil {
+		return false, err
+	}
+	defer cleanup()
+	return readUninstallConfirmation(in, out)
+}
+
+func readUninstallConfirmation(in io.Reader, out io.Writer) (bool, error) {
+	if out == nil {
+		out = os.Stdout
+	}
+	fmt.Fprint(out, "确认彻底完全删除 Xboard-Node（包含服务、程序、配置、凭据及运行数据）? [y/N]: ")
+	reader := bufio.NewReader(in)
+	answer, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	answer = strings.TrimSpace(answer)
+	return answer == "y" || answer == "Y", nil
+}
+
+func runMenuFrom(in io.Reader, out io.Writer) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	reader := bufio.NewReader(in)
+	fmt.Fprintln(out, "Xboard-Node 管理菜单:")
+	fmt.Fprintln(out, "  1. 查看当前 Xboard-Node 状态及最新 xray 日志")
+	fmt.Fprintln(out, "  2. 彻底完全删除 Xboard-Node")
+	fmt.Fprintln(out, "  3. 重启 Xboard-Node")
+	fmt.Fprintln(out, "  0. 退出")
+	fmt.Fprint(out, "请选择 [0-3]: ")
 
 	line, err := reader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -564,11 +611,11 @@ func runUninstall(args []string) error {
 	}
 
 	if !yes {
-		fmt.Print("确认彻底完全删除 Xboard-Node（包含服务、程序、配置、凭据及运行数据）? [y/N]: ")
-		reader := bufio.NewReader(os.Stdin)
-		answer, _ := reader.ReadString('\n')
-		answer = strings.TrimSpace(answer)
-		if answer != "y" && answer != "Y" {
+		confirmed, err := promptUninstallConfirmation(os.Stdin, defaultOpenTTY, os.Stdout)
+		if err != nil {
+			return err
+		}
+		if !confirmed {
 			fmt.Println("已取消删除")
 			return nil
 		}
@@ -753,6 +800,7 @@ func runRestart() error {
 			return fmt.Errorf("restart service: %w", err)
 		}
 		if err := waitForServiceHealthy(30 * time.Second); err != nil {
+			printRecentServiceLogs(serviceName, 20)
 			return fmt.Errorf("service restarted but health check failed: %w", err)
 		}
 		fmt.Printf("重启成功 (service=%s, health=%s)\n", systemctlState(), instanceAwareHealth())
@@ -880,6 +928,20 @@ func printRecentServiceLogs(unit string, lines int) {
 	}
 }
 
+func isXboardNodeProcess(comm, exe string) bool {
+	c := strings.TrimSpace(comm)
+	if c == "xboard-node" || strings.HasPrefix(c, "xboard-node-") {
+		return true
+	}
+	if strings.TrimSpace(exe) != "" {
+		base := filepath.Base(strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)"))
+		if base == "xboard-node" || strings.HasPrefix(base, "xboard-node-") {
+			return true
+		}
+	}
+	return false
+}
+
 func findXboardNodePIDs() ([]int, bool) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -895,21 +957,15 @@ func findXboardNodePIDs() ([]int, bool) {
 		if err != nil || pid <= 0 || pid == selfPID {
 			continue
 		}
-		matched := false
+		comm := ""
 		if commBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm")); err == nil {
-			if strings.TrimSpace(string(commBytes)) == "xboard-node" {
-				matched = true
-			}
+			comm = string(commBytes)
 		}
-		if !matched {
-			if exe, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe")); err == nil {
-				base := filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
-				if base == "xboard-node" {
-					matched = true
-				}
-			}
+		exe := ""
+		if link, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe")); err == nil {
+			exe = link
 		}
-		if matched {
+		if isXboardNodeProcess(comm, exe) {
 			pids = append(pids, pid)
 		}
 	}
@@ -940,6 +996,14 @@ func terminateLingeringProcesses() {
 				_ = proc.Kill()
 			}
 		}
+		killDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(killDeadline) {
+			still, _ := findXboardNodePIDs()
+			if len(still) == 0 {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		return
 	}
 
@@ -957,6 +1021,13 @@ func terminateLingeringProcesses() {
 		time.Sleep(200 * time.Millisecond)
 	}
 	_ = exec.Command("pkill", "-KILL", "-x", "xboard-node").Run()
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if err := exec.Command("pgrep", "-x", "xboard-node").Run(); err != nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func isPermissionDenied(err error) bool {
@@ -1966,7 +2037,7 @@ func runConfigInit(args []string) error {
 		Panel: config.PanelConfig{URL: panelURL},
 		Kernel: config.KernelConfig{
 			Type:     kernelType,
-			LogLevel: "info",
+			LogLevel: "warning",
 		},
 		Log:        config.LogConfig{Level: "info", Output: "stdout"},
 		HealthPort: healthPort,

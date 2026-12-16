@@ -29,6 +29,7 @@ type fakeKernel struct {
 	addCalls    int
 	removeCalls int
 
+	onReload      func()
 	onUpdateUsers func([]model.UserSpec)
 	onAddUsers    func([]model.UserSpec)
 	onRemoveUsers func([]model.UserSpec)
@@ -54,6 +55,9 @@ func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	_, _ = nodeConfig, users
 	f.reloadCalls++
+	if f.onReload != nil {
+		f.onReload()
+	}
 	return f.reloadErr
 }
 func (f *fakeKernel) AddUsers(users []model.UserSpec) (int, error) {
@@ -232,15 +236,15 @@ func TestApplyUserDeltaAddRotatesUUIDOnSingleUserWithoutStoppingKernel(t *testin
 	}
 }
 
-func TestApplyRemoteOverridesUpdatesKernelLogLevel(t *testing.T) {
+func TestApplyRemoteOverridesKeepsKernelLogLevelWarning(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
-	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"}}
-	s.localKernelLogLevel = "warn"
+	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "info"}}
+	s.localKernelLogLevel = "info"
 
 	changed, err := s.applyRemoteOverrides(context.Background(), &model.NodeSpec{
 		Protocol:       "vless",
-		KernelLogLevel: "info",
+		KernelLogLevel: "debug",
 	})
 	if err != nil {
 		t.Fatalf("applyRemoteOverrides error: %v", err)
@@ -248,8 +252,8 @@ func TestApplyRemoteOverridesUpdatesKernelLogLevel(t *testing.T) {
 	if changed {
 		t.Fatal("expected changed=false")
 	}
-	if s.cfg.Kernel.LogLevel != "info" {
-		t.Fatalf("Kernel.LogLevel = %q, want info", s.cfg.Kernel.LogLevel)
+	if s.cfg.Kernel.LogLevel != "warning" {
+		t.Fatalf("Kernel.LogLevel = %q, want warning", s.cfg.Kernel.LogLevel)
 	}
 }
 
@@ -304,8 +308,8 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 	if k.startCalls != 0 {
 		t.Fatalf("expected kernel not to start with 0 users, got startCalls=%d", k.startCalls)
 	}
-	if s.cfg.Kernel.LogLevel != "info" {
-		t.Fatalf("Kernel.LogLevel = %q, want info", s.cfg.Kernel.LogLevel)
+	if s.cfg.Kernel.LogLevel != "warning" {
+		t.Fatalf("Kernel.LogLevel = %q, want warning", s.cfg.Kernel.LogLevel)
 	}
 
 	// When the first user arrives later, kernel starts cleanly.
@@ -361,8 +365,8 @@ func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnReloadFailure(t *testin
 	if s.lastConfigHash != computeConfigHash(initialCfg) {
 		t.Fatal("expected lastConfigHash unchanged so next poll can retry")
 	}
-	if s.cfg.Kernel.LogLevel != "warn" {
-		t.Fatalf("expected Kernel.LogLevel rolled back to warn, got %q", s.cfg.Kernel.LogLevel)
+	if s.cfg.Kernel.LogLevel != "warning" {
+		t.Fatalf("expected Kernel.LogLevel fixed at warning, got %q", s.cfg.Kernel.LogLevel)
 	}
 	if src.resetCount == 0 {
 		t.Fatal("expected ResetETags to be called on failed WS reload")
@@ -892,4 +896,83 @@ func TestApplyPullResultIgnoresStaleRESTConfigAfterConcurrentWSUpdate(t *testing
 			t.Fatalf("lastConfig = %+v, want port 9443 (stale poll must not revert WS config)", s.lastConfig)
 		}
 	})
+}
+
+func TestApplyChangesDoesNotRestartHealthyKernelAfterReloadRollback(t *testing.T) {
+	t.Run("keeps rolled-back healthy kernel running without second Start", func(t *testing.T) {
+		k := &fakeKernel{
+			running:   true,
+			reloadErr: errors.New("port bind failed; rolled back to previous instance"),
+		}
+		s := newTestService(k)
+		s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 9443, Cipher: "aes-128-gcm"}
+		s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+		if ok := s.applyChanges(context.Background(), true, false); ok {
+			t.Fatal("expected applyChanges to return false on reload failure")
+		}
+		if k.reloadCalls != 1 {
+			t.Fatalf("reloadCalls = %d, want 1", k.reloadCalls)
+		}
+		if k.startCalls != 0 {
+			t.Fatalf("startCalls = %d, want 0 (must not disrupt healthy rolled-back kernel)", k.startCalls)
+		}
+		if !k.IsRunning() {
+			t.Fatal("expected healthy rolled-back kernel to remain running")
+		}
+	})
+
+	t.Run("attempts Start fallback only when kernel is no longer running after Reload error", func(t *testing.T) {
+		k := &fakeKernel{
+			running:   true,
+			reloadErr: errors.New("reload and rollback both failed"),
+			startErr:  errors.New("start failed"),
+		}
+		k.onReload = func() { k.running = false }
+		s := newTestService(k)
+		s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 9443, Cipher: "aes-128-gcm"}
+		s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+
+		if ok := s.applyChanges(context.Background(), true, false); ok {
+			t.Fatal("expected applyChanges to return false when start fallback fails")
+		}
+		if k.reloadCalls != 1 || k.startCalls != 1 {
+			t.Fatalf("calls = (reload=%d, start=%d), want (1, 1)", k.reloadCalls, k.startCalls)
+		}
+	})
+}
+
+func TestPullViaAPIAsyncAppliesUsersOnPartialPollConfigValidationError(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "warning"}}
+	s.lastConfig = &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "aes-128-gcm"}
+	s.lastConfigHash = computeConfigHash(s.lastConfig)
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-old"}})
+
+	rotated := []model.UserSpec{{ID: 1, UUID: "uuid-reset"}}
+	s.source = &fakeSource{
+		supportsPolling: true,
+		pollFn: func(ctx context.Context) (controlplane.Snapshot, error) {
+			return controlplane.Snapshot{Users: rotated}, errors.New("poll config normalize: invalid tls")
+		},
+	}
+
+	s.pullViaAPIAsync(context.Background())
+
+	var res pullResult
+	select {
+	case res = <-s.pullResults:
+	case <-time.After(time.Second):
+		t.Fatal("expected partial pullResult with fresh users to be delivered despite config validation error")
+	}
+
+	s.applyPullResult(context.Background(), res)
+
+	if k.updateCalls != 1 {
+		t.Fatalf("UpdateUsers calls = %d, want 1", k.updateCalls)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "uuid-reset" {
+		t.Fatalf("lastUsers = %+v, want uuid-reset", s.lastUsers)
+	}
 }

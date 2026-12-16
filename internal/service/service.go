@@ -26,7 +26,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
-const finalReportTimeout = 3 * time.Second
+const (
+	finalReportTimeout  = 3 * time.Second
+	fixedKernelLogLevel = "warning"
+)
 
 type Service struct {
 	cfg                 *config.Config
@@ -344,21 +347,15 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	return nil
 }
 
-// applyRemoteOverrides updates service-level settings (kernel log level) from
-// the panel's NodeSpec.
+// applyRemoteOverrides enforces the fixed xray kernel log level ("warning")
+// regardless of panel-delivered kernel_log_level or local config overrides.
 func (s *Service) applyRemoteOverrides(_ context.Context, nc *model.NodeSpec) (bool, error) {
 	if nc == nil {
 		return false, nil
 	}
 
-	// Dynamic Log Level (Kernel)
-	targetLogLevel := s.localKernelLogLevel
-	if nc.KernelLogLevel != "" {
-		targetLogLevel = nc.KernelLogLevel
-	}
-	if s.cfg != nil && targetLogLevel != "" && targetLogLevel != s.cfg.Kernel.LogLevel {
-		nlog.Core().Info("kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", targetLogLevel)
-		s.cfg.Kernel.LogLevel = targetLogLevel
+	if s.cfg != nil && s.cfg.Kernel.LogLevel != fixedKernelLogLevel {
+		s.cfg.Kernel.LogLevel = fixedKernelLogLevel
 	}
 
 	return false, nil
@@ -687,10 +684,16 @@ func (s *Service) pullViaAPIAsyncWithOptions(ctx context.Context, force bool) {
 		snapshot, err := s.source.Poll(ctx)
 		if err != nil {
 			nlog.Core().Error("poll control plane failed", "error", err)
-			s.pullBackoff.onFailure()
-			return
+			if snapshot.Users == nil {
+				s.pullBackoff.onFailure()
+				return
+			}
+			// Partial poll result: config failed validation (its ETag was reset
+			// by the control plane), while fresh users (e.g. subscription resets)
+			// were fetched and must still be applied immediately.
+		} else {
+			s.pullBackoff.onSuccess()
 		}
-		s.pullBackoff.onSuccess()
 
 		result := pullResult{
 			pushInterval:            snapshot.PushInterval,
@@ -1169,7 +1172,15 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	// If config changed, delegate to kernel.Reload.
 	if configChanged && s.kernel.IsRunning() {
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers); err != nil {
-			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
+			// Xray.Reload already rolls back to the previous healthy instance
+			// when hot-reload fails. Do not call startKernel again while the
+			// rolled-back kernel is still running, or we would tear down the
+			// healthy old instance and fail a second time with the same config.
+			if s.kernel.IsRunning() {
+				nlog.Core().Warn(fmt.Sprintf("reload failed, keeping rolled-back kernel running: %v", err))
+				return false
+			}
+			nlog.Core().Warn(fmt.Sprintf("reload failed and kernel stopped, restarting: %v", err))
 			return s.startKernel(s.lastConfig, s.lastUsers)
 		}
 		s.appliedState.Config = s.lastConfig
