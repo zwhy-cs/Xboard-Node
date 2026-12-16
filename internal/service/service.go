@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,29 +24,21 @@ import (
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
-const (
-	finalReportTimeout  = 3 * time.Second
-	fixedKernelLogLevel = "warning"
-)
+const finalReportTimeout = 3 * time.Second
 
 type Service struct {
-	cfg                 *config.Config
-	source              controlplane.Source
-	sink                controlplane.Sink
-	kernel              kernel.Kernel
-	tracker             *tracker.Tracker
-	limiter             *limiter.Limiter
-	speedTracker        *limiter.SpeedTracker
-	localKernelLogLevel string
+	cfg          *config.Config
+	source       controlplane.Source
+	sink         controlplane.Sink
+	kernel       kernel.Kernel
+	tracker      *tracker.Tracker
+	speedTracker *limiter.SpeedTracker
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
 
-	// nodeLog is the logger with node context for this service instance.
 	nodeLog *nlog.NodeLog
 
-	// appliedState tracks the configuration and users that are currently
-	// successfully running in the kernel.
 	appliedState struct {
 		Config *model.NodeSpec
 		Users  []model.UserSpec
@@ -139,41 +129,26 @@ func (b *apiBackoff) onFailure() {
 }
 
 func New(cfg *config.Config) *Service {
-	var cp controlplane.ControlPlane
-	if cfg.IsStandalone() {
-		cp = controlplane.NewLocalControlPlane(cfg)
-	} else {
-		cp = controlplane.NewPanelControlPlane(cfg.Panel, cfg.WS, cfg.Kernel)
-	}
+	cp := controlplane.NewPanelControlPlane(cfg.Panel, cfg.WS)
 	return newService(cfg, cp)
 }
 
-// NewWithControlPlane creates a Service with an externally-provided
-// ControlPlane. Used by the machine orchestrator to inject a
-// MachinePanelControlPlane with WS mux routing.
 func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	return newService(cfg, cp)
 }
 
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
-	k := xray.New(cfg.Kernel)
-
-	l := limiter.New()
-	st := limiter.NewSpeedTracker(l)
-
 	return &Service{
-		cfg:                 cfg,
-		source:              cp,
-		sink:                cp,
-		kernel:              k,
-		tracker:             tracker.New(),
-		limiter:             l,
-		speedTracker:        st,
-		localKernelLogLevel: cfg.Kernel.LogLevel,
-		wsEvents:            make(chan controlplane.Event, 16),
-		wsStatusCh:          make(chan controlplane.StatusChange, 4),
-		pullResults:         make(chan pullResult, 1),
-		resyncTriggerCh:     make(chan struct{}, 1),
+		cfg:             cfg,
+		source:          cp,
+		sink:            cp,
+		kernel:          xray.New(cfg.Kernel),
+		tracker:         tracker.New(),
+		speedTracker:    limiter.NewSpeedTracker(),
+		wsEvents:        make(chan controlplane.Event, 16),
+		wsStatusCh:      make(chan controlplane.StatusChange, 4),
+		pullResults:     make(chan pullResult, 1),
+		resyncTriggerCh: make(chan struct{}, 1),
 	}
 }
 
@@ -271,9 +246,7 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 func (s *Service) initialSetup(ctx context.Context) error {
-	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
-	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
 	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)
 	if err != nil {
@@ -307,14 +280,11 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 	if bootstrap.Config == nil {
 		if bootstrap.Push != nil {
-			// In machine mode a shared WS client may be available before the first
-			// per-node snapshot arrives. In that case we wait for subsequent WS/REST
-			// updates instead of failing startup.
 			return nil
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config); err != nil {
+	if err := model.ValidateNodeSpec(bootstrap.Config); err != nil {
 		return err
 	}
 
@@ -330,10 +300,6 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
-	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
-		return fmt.Errorf("apply remote overrides: %w", err)
-	}
-
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
@@ -345,20 +311,6 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 	s.markMailboxReadyAndDrain(ctx)
 	return nil
-}
-
-// applyRemoteOverrides enforces the fixed xray kernel log level ("warning")
-// regardless of panel-delivered kernel_log_level or local config overrides.
-func (s *Service) applyRemoteOverrides(_ context.Context, nc *model.NodeSpec) (bool, error) {
-	if nc == nil {
-		return false, nil
-	}
-
-	if s.cfg != nil && s.cfg.Kernel.LogLevel != fixedKernelLogLevel {
-		s.cfg.Kernel.LogLevel = fixedKernelLogLevel
-	}
-
-	return false, nil
 }
 
 // startWSClient starts the push client goroutine if a client is configured.
@@ -396,9 +348,6 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 	if state.HasUsers {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: state.Users})
-	}
-	if state.HasDevices {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
 	}
 	if state.NeedsReconcile {
 		s.requestWSResync(ctx, "machine_mailbox_reconcile")
@@ -468,8 +417,6 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		} else {
 			nlog.Core().Info("ws disconnected")
 		}
-		// Clear global device state on disconnect
-		s.kernel.ClearGlobalDevices()
 		s.pullViaAPIAsyncForce(ctx)
 	}
 }
@@ -505,9 +452,7 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 		nlog.Core().Debug("push discovery failed", "error", err)
 		return
 	}
-	if s.source.SupportsPolling() {
-		s.pullViaAPIAsyncForce(ctx)
-	}
+	s.pullViaAPIAsyncForce(ctx)
 
 	if pushClient != nil {
 		if s.wsClient == nil {
@@ -552,15 +497,11 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.wsConfigSeq++
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config); err != nil {
+		if err := model.ValidateNodeSpec(event.Config); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
 		s.resetSourceETags()
-		if _, err := s.applyRemoteOverrides(ctx, event.Config); err != nil {
-			nlog.Core().Warn("ws remote overrides failed, keeping previous config for retry", "error", err)
-			return
-		}
 		// Keep nodeLog aligned whenever protocol or port changes.
 		prevNodeLog := s.nodeLog
 		s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
@@ -578,9 +519,6 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevHash
 			s.nodeLog = prevNodeLog
-			if prevConfig != nil {
-				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
-			}
 			s.resetSourceETags()
 			return
 		}
@@ -612,12 +550,6 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
 
-	case controlplane.EventSyncDevices:
-		// Sync global device state
-		if event.DeviceUsers != nil {
-			s.kernel.UpdateGlobalDevices(event.DeviceUsers)
-		}
-
 	default:
 		nlog.Core().Debug(fmt.Sprintf("unknown ws event: %v", event.Type))
 	}
@@ -637,7 +569,7 @@ func (s *Service) pullViaAPIAsyncForce(ctx context.Context) {
 }
 
 func (s *Service) pullViaAPIAsyncWithOptions(ctx context.Context, force bool) {
-	if s.source == nil || !s.source.SupportsPolling() {
+	if s.source == nil {
 		return
 	}
 	if !force && s.pullBackoff.shouldSkip() {
@@ -804,18 +736,13 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config); err != nil {
+		if err := model.ValidateNodeSpec(result.config); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
-			s.resetSourceETags()
-			result.config = nil
-		} else if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
-			nlog.Core().Warn("poll remote overrides failed, keeping previous config for retry", "error", err)
 			s.resetSourceETags()
 			result.config = nil
 		} else {
 			configChanged = true
 			configSet = true
-			// Update node logger whenever protocol or port changes.
 			prevNodeLog = s.nodeLog
 			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			s.metricsMu.Lock()
@@ -882,9 +809,6 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 				s.metricsMu.Unlock()
 				s.lastConfigHash = prevHash
 				s.nodeLog = prevNodeLog
-				if prevConfig != nil {
-					_, _ = s.applyRemoteOverrides(ctx, prevConfig)
-				}
 				s.resetSourceETags()
 			}
 			if usersChanged {
@@ -921,8 +845,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.metricsMu.RUnlock()
 	prevHash = s.lastUserHash
 
-	s.limiter.UpdateUsers(users)
-	s.speedTracker.UpdateBuckets()
+	s.speedTracker.UpdateUsers(users)
 
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
@@ -935,8 +858,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
-	s.limiter.UpdateUsers(users)
-	s.speedTracker.UpdateBuckets()
+	s.speedTracker.UpdateUsers(users)
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
@@ -958,10 +880,6 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	if s.nodeLog == nil {
 		s.nodeLog = nlog.ForNode(nc.Protocol, nc.ServerPort)
 	}
-	s.speedTracker.SetLogCallback(func(msg string) {
-		fullMsg := fmt.Sprintf("speedtracker: %s active_limiters=%d", msg, s.speedTracker.LimitedUserCount())
-		s.nodeLog.Info(fullMsg)
-	})
 	s.nodeLog.Info(fmt.Sprintf("started, %d users", len(users)))
 	return true
 }
@@ -1219,7 +1137,7 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 // pushReportAsync sends the report in a background goroutine so the select
 // loop is never blocked by slow HTTP. Only one push runs at a time.
 func (s *Service) pushReportAsync() {
-	if !s.sink.SupportsReporting() {
+	if s.sink == nil {
 		return
 	}
 	if !s.pushActive.CompareAndSwap(false, true) {
@@ -1260,7 +1178,7 @@ func (s *Service) pushReportAsync() {
 // pushReportSync is used only during shutdown to send final data with a
 // bounded timeout so a slow/unreachable panel never blocks node teardown.
 func (s *Service) pushReportSync() {
-	if s.sink == nil || !s.sink.SupportsReporting() {
+	if s.sink == nil {
 		return
 	}
 	traffic := s.tracker.FlushTraffic()
@@ -1361,10 +1279,7 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"connected": wsConnected,
 	}
 
-	// Limiter metrics.
-	lm := s.limiter.SnapshotMetrics()
 	m["limits"] = map[string]interface{}{
-		"device_limit_events": lm.DeviceLimitEvents,
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 
@@ -1428,152 +1343,4 @@ func (s *Service) sendDeviceBatch() {
 // reportDevices periodically reports device snapshot to panel.
 func (s *Service) reportDevices() {
 	s.sendDeviceBatch()
-}
-
-// ─── Runtime validation ─────────────────────────────────────────────────
-
-func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec) error {
-	if spec == nil {
-		return fmt.Errorf("node spec is nil")
-	}
-	if !containsString(kcfgSupported, spec.Protocol) {
-		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfgKernelType(cfg))
-	}
-	if err := validateProtocolRequirements(spec, cfgKernelType(cfg)); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validateProtocolRequirements(spec *model.NodeSpec, kernelType string) error {
-	switch spec.Protocol {
-	case "vless":
-		if spec.TLS != 2 {
-			return fmt.Errorf("protocol %q only supports REALITY (tls=2)", spec.Protocol)
-		}
-		return validateRealityRequirements(spec, kernelType)
-	case "shadowsocks":
-		return validateShadowsocksRequirements(spec)
-	default:
-		return fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", spec.Protocol)
-	}
-}
-
-func validateShadowsocksRequirements(spec *model.NodeSpec) error {
-	cipher := strings.ToLower(strings.TrimSpace(spec.Cipher))
-	if cipher == "" {
-		return fmt.Errorf("shadowsocks requires cipher")
-	}
-	switch cipher {
-	case "2022-blake3-chacha20-poly1305":
-		return fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", spec.Cipher)
-	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
-		if strings.TrimSpace(spec.ServerKey) == "" {
-			return fmt.Errorf("shadowsocks %s requires server_key", cipher)
-		}
-		return nil
-	case "aes-128-gcm", "aead_aes_128_gcm",
-		"aes-256-gcm", "aead_aes_256_gcm",
-		"chacha20-ietf-poly1305", "chacha20-poly1305", "aead_chacha20_poly1305",
-		"xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
-		return nil
-	default:
-		return fmt.Errorf("unsupported shadowsocks cipher %q", spec.Cipher)
-	}
-}
-
-func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
-	network := strings.ToLower(strings.TrimSpace(spec.Network))
-	switch network {
-	case "", "tcp", "raw", "xhttp", "splithttp", "grpc":
-	default:
-		return fmt.Errorf("reality tls only supports tcp/raw, xhttp/splithttp, or grpc transport (got %q)", spec.Network)
-	}
-	if spec.TLSSettings == nil {
-		return fmt.Errorf("reality tls requires tls_settings")
-	}
-	privateKey := strings.TrimSpace(stringValue(spec.TLSSettings["private_key"]))
-	serverName := strings.TrimSpace(stringValue(spec.TLSSettings["server_name"]))
-	dest := strings.TrimSpace(stringValue(spec.TLSSettings["dest"]))
-	target := strings.TrimSpace(stringValue(spec.TLSSettings["target"]))
-	hasServerNames := hasNonEmptyStringSlice(spec.TLSSettings["server_names"])
-	if privateKey == "" {
-		return fmt.Errorf("reality tls requires tls_settings.private_key")
-	}
-	if serverName == "" && !hasServerNames {
-		if dest == "" && target == "" {
-			return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
-		}
-		if extractRealityHost(target) == "" && extractRealityHost(dest) == "" {
-			return fmt.Errorf("reality tls requires tls_settings.server_name or a hostname in tls_settings.dest")
-		}
-	}
-	return nil
-}
-
-func extractRealityHost(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "@") {
-		return ""
-	}
-	if host, _, err := net.SplitHostPort(s); err == nil {
-		return strings.TrimSpace(host)
-	}
-	// Bare numeric port (e.g. "443") has no hostname.
-	allDigits := true
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
-		return ""
-	}
-	return s
-}
-
-func hasNonEmptyStringSlice(v any) bool {
-	switch items := v.(type) {
-	case string:
-		return strings.TrimSpace(items) != ""
-	case []string:
-		for _, item := range items {
-			if strings.TrimSpace(item) != "" {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range items {
-			if item != nil && strings.TrimSpace(fmt.Sprintf("%v", item)) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func cfgKernelType(cfg *config.Config) string {
-	if cfg == nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(cfg.Kernel.Type))
-}
-
-func containsString(items []string, target string) bool {
-	for _, item := range items {
-		if item == target {
-			return true
-		}
-	}
-	return false
-}
-
-func stringValue(v any) string {
-	switch value := v.(type) {
-	case string:
-		return value
-	default:
-		return ""
-	}
 }

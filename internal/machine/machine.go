@@ -188,7 +188,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) bool
 		return mb
 	}
 
-	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
+	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, push, registerFn)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
@@ -523,7 +523,7 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		return
 	}
 
-	translated, err := controlplane.TranslateWSEvent(event, o.cfg.Kernel)
+	translated, err := controlplane.TranslateWSEvent(event)
 	if err != nil {
 		nlog.Core().Warn("machine ws event translation failed",
 			"type", event.Type, "node_id", nodeID, "error", err)
@@ -576,12 +576,6 @@ func (o *Orchestrator) onWSStatusFor(client *panel.WSClient, status panel.WSStat
 	if status.Connected {
 		o.requestRediscover()
 	}
-}
-
-func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusChange) {
-	o.eventsMu.Lock()
-	o.statuses[nodeID] = st
-	o.eventsMu.Unlock()
 }
 
 // registerNodeForMailbox registers the status channel only if the node's

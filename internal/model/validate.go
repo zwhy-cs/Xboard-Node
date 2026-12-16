@@ -4,53 +4,34 @@ import (
 	"fmt"
 	"net"
 	"strings"
-
-	"github.com/cedar2025/xboard-node/internal/config"
 )
 
-func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
+// ValidateNodeSpec validates that a panel NodeSpec matches the supported
+// xray-core protocols (VLESS REALITY and Shadowsocks) and valid custom outbounds.
+func ValidateNodeSpec(n *NodeSpec) error {
 	if n == nil {
 		return nil
 	}
-
-	effectiveKernelType := strings.TrimSpace(kcfg.Type)
-	if effectiveKernelType == "" {
-		effectiveKernelType = strings.TrimSpace(n.KernelType)
-	}
-	kernelType, err := normalizeKernelType(effectiveKernelType)
-	if err != nil {
-		return fmt.Errorf("normalize kernel type: %w", err)
-	}
-
-	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound)
-	if err != nil {
-		return fmt.Errorf("collect additional outbound tags: %w", err)
-	}
-	if err := validateOutboundTagCollisions(n.CustomOutbounds, additionalOutboundSources); err != nil {
-		return fmt.Errorf("validate outbound tags: %w", err)
-	}
-	additionalTags := additionalTagNames(additionalOutboundSources)
-	availableTags := buildAvailableOutboundTags(n.CustomOutbounds, additionalTags)
-	if err := ValidateCustomOutboundsForKernel(n.CustomOutbounds, kernelType, additionalTags); err != nil {
-		return fmt.Errorf("validate custom outbounds: %w", err)
-	}
-	if err := ValidateCustomRouteRules(n.CustomRouteRules, kernelType, availableTags); err != nil {
-		return fmt.Errorf("validate custom route rules: %w", err)
-	}
-	if err := validateProtocolSpec(n, kernelType); err != nil {
+	if err := validateCustomOutbounds(n.CustomOutbounds); err != nil {
 		return err
 	}
-	if err := validateTransportKernel(n, kernelType); err != nil {
-		return err
+	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	switch proto {
+	case "vless":
+		if n.TLS != 2 {
+			return fmt.Errorf("protocol %q only supports REALITY (tls=2)", n.Protocol)
+		}
+		if err := validateRealityTransport(n.Network); err != nil {
+			return err
+		}
+		return validateRealitySettings(n)
+	case "shadowsocks":
+		return validateShadowsocksSpec(n)
+	default:
+		return fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", n.Protocol)
 	}
-	if err := validateShadowsocksSpec(n, kernelType); err != nil {
-		return err
-	}
-	return nil
 }
 
-// xrayRealitySupportedTransports lists transport types supported by upstream
-// xray-core v26.11+ with REALITY security (RAW/TCP, XHTTP, and gRPC).
 var xrayRealitySupportedTransports = map[string]bool{
 	"":          true,
 	"tcp":       true,
@@ -60,8 +41,6 @@ var xrayRealitySupportedTransports = map[string]bool{
 	"grpc":      true,
 }
 
-// xrayShadowsocksAEADCiphers lists legacy Shadowsocks AEAD ciphers accepted by
-// upstream xray-core.
 var xrayShadowsocksAEADCiphers = map[string]bool{
 	"aes-128-gcm":             true,
 	"aead_aes_128_gcm":        true,
@@ -75,25 +54,15 @@ var xrayShadowsocksAEADCiphers = map[string]bool{
 	"aead_xchacha20_poly1305": true,
 }
 
-func validateProtocolSpec(n *NodeSpec, kernelType string) error {
-	if n == nil || kernelType != "xray" {
-		return nil
+func validateRealityTransport(network string) error {
+	netType := strings.ToLower(strings.TrimSpace(network))
+	if !xrayRealitySupportedTransports[netType] {
+		return fmt.Errorf("transport %q is not supported by xray-core REALITY; use tcp/raw, xhttp, or grpc", network)
 	}
-	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
-	switch proto {
-	case "vless":
-		if n.TLS != 2 {
-			return fmt.Errorf("protocol %q only supports REALITY (tls=2)", n.Protocol)
-		}
-		return validateRealitySettingsSpec(n)
-	case "shadowsocks":
-		return nil
-	default:
-		return fmt.Errorf("protocol %q is not supported (only vless REALITY and shadowsocks)", n.Protocol)
-	}
+	return nil
 }
 
-func validateRealitySettingsSpec(n *NodeSpec) error {
+func validateRealitySettings(n *NodeSpec) error {
 	if n.TLSSettings == nil {
 		return fmt.Errorf("reality tls requires tls_settings")
 	}
@@ -111,6 +80,67 @@ func validateRealitySettingsSpec(n *NodeSpec) error {
 		}
 		if extractRealityHostName(target) == "" && extractRealityHostName(dest) == "" {
 			return fmt.Errorf("reality tls requires tls_settings.server_name or a hostname in tls_settings.dest")
+		}
+	}
+	return nil
+}
+
+func validateShadowsocksSpec(n *NodeSpec) error {
+	cipher := strings.ToLower(strings.TrimSpace(n.Cipher))
+	if cipher == "" {
+		return fmt.Errorf("shadowsocks requires cipher")
+	}
+	switch cipher {
+	case "2022-blake3-chacha20-poly1305":
+		return fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", n.Cipher)
+	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
+		if strings.TrimSpace(n.ServerKey) == "" {
+			return fmt.Errorf("shadowsocks 2022 cipher %q requires non-empty server_key", cipher)
+		}
+		return nil
+	default:
+		if !xrayShadowsocksAEADCiphers[cipher] {
+			return fmt.Errorf("unsupported shadowsocks cipher %q", n.Cipher)
+		}
+		return nil
+	}
+}
+
+func validateCustomOutbounds(outbounds []OutboundConfig) error {
+	if len(outbounds) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(outbounds))
+	available := map[string]struct{}{"direct": {}, "block": {}}
+	for i, ob := range outbounds {
+		tag := strings.TrimSpace(ob.Tag)
+		proto := strings.TrimSpace(ob.Protocol)
+		if tag == "" {
+			return fmt.Errorf("custom_outbounds[%d].tag is required", i)
+		}
+		if proto == "" {
+			return fmt.Errorf("custom_outbounds[%d].protocol is required", i)
+		}
+		key := strings.ToLower(tag)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("custom_outbounds[%d].tag duplicates %q", i, tag)
+		}
+		seen[key] = struct{}{}
+		available[key] = struct{}{}
+	}
+	for i, ob := range outbounds {
+		if ob.ProxyTag == "" {
+			continue
+		}
+		pt := strings.ToLower(strings.TrimSpace(ob.ProxyTag))
+		if pt == "" {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not be blank", i)
+		}
+		if pt == strings.ToLower(strings.TrimSpace(ob.Tag)) {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not reference itself", i)
+		}
+		if _, ok := available[pt]; !ok {
+			return fmt.Errorf("custom_outbounds[%d].proxy_tag references unknown outbound %q", i, ob.ProxyTag)
 		}
 	}
 	return nil
@@ -153,86 +183,10 @@ func extractRealityHostName(raw string) string {
 	if s == "" {
 		return ""
 	}
-	allDigits := true
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			allDigits = false
-			break
+			return s
 		}
 	}
-	if allDigits {
-		return ""
-	}
-	return s
-}
-
-func validateTransportKernel(n *NodeSpec, kernelType string) error {
-	if n == nil || kernelType != "xray" {
-		return nil
-	}
-	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
-	if proto != "vless" {
-		return nil
-	}
-	network := strings.ToLower(strings.TrimSpace(n.Network))
-	if !xrayRealitySupportedTransports[network] {
-		return fmt.Errorf("transport %q is not supported by xray-core REALITY; use tcp/raw, xhttp, or grpc", network)
-	}
-	return nil
-}
-
-func validateShadowsocksSpec(n *NodeSpec, kernelType string) error {
-	if n == nil || kernelType != "xray" {
-		return nil
-	}
-	if !strings.EqualFold(strings.TrimSpace(n.Protocol), "shadowsocks") {
-		return nil
-	}
-	cipher := strings.ToLower(strings.TrimSpace(n.Cipher))
-	if cipher == "" {
-		return fmt.Errorf("shadowsocks requires cipher")
-	}
-	switch cipher {
-	case "2022-blake3-chacha20-poly1305":
-		return fmt.Errorf("shadowsocks cipher %q does not support multi-user mode in xray-core; use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm", n.Cipher)
-	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
-		if strings.TrimSpace(n.ServerKey) == "" {
-			return fmt.Errorf("shadowsocks 2022 cipher %q requires non-empty server_key", cipher)
-		}
-		return nil
-	default:
-		if !xrayShadowsocksAEADCiphers[cipher] {
-			return fmt.Errorf("unsupported shadowsocks cipher %q", n.Cipher)
-		}
-		return nil
-	}
-}
-
-func normalizeKernelType(value string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "xray", "xray-core":
-		return "xray", nil
-	default:
-		return "", fmt.Errorf("unsupported kernel type %q (only xray is supported)", value)
-	}
-}
-
-func buildAvailableOutboundTags(structured []OutboundConfig, rawTags []string) map[string]struct{} {
-	available := map[string]struct{}{
-		"direct": {},
-		"block":  {},
-	}
-	for _, outbound := range structured {
-		tag := strings.ToLower(strings.TrimSpace(outbound.Tag))
-		if tag != "" {
-			available[tag] = struct{}{}
-		}
-	}
-	for _, tag := range rawTags {
-		tag = strings.ToLower(strings.TrimSpace(tag))
-		if tag != "" {
-			available[tag] = struct{}{}
-		}
-	}
-	return available
+	return ""
 }

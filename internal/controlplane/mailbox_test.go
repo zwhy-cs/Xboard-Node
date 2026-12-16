@@ -54,20 +54,6 @@ func TestNodeMailboxFullUsersOverwriteAndDeltaBeforeBaseline(t *testing.T) {
 	}
 }
 
-func TestNodeMailboxDevicesLatestWins(t *testing.T) {
-	mb := NewNodeMailbox()
-	mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"1.1.1.1"}}})
-	mb.Apply(Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{1: {"2.2.2.2"}}})
-	mb.MarkReady()
-	state := mb.DrainIfReady()
-	if !state.HasDevices {
-		t.Fatal("expected devices state")
-	}
-	if got := state.DeviceUsers[1][0]; got != "2.2.2.2" {
-		t.Fatalf("unexpected device state: %v", state.DeviceUsers)
-	}
-}
-
 func TestNodeMailboxReconcileNotifies(t *testing.T) {
 	mb := NewNodeMailbox()
 	mb.MarkReady()

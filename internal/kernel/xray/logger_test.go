@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayLog "github.com/xtls/xray-core/common/log"
 	xrayCore "github.com/xtls/xray-core/core"
@@ -33,7 +32,8 @@ func mustBuildXrayInstance(t *testing.T, logLevel string, port int) *xrayCore.In
 	users := []model.UserSpec{
 		{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
 	}
-	cfg, err := buildConfigValidated(config.KernelConfig{Type: "xray", LogLevel: logLevel}, nc, users)
+	_ = logLevel
+	cfg, err := buildConfigValidated(nc, users)
 	if err != nil {
 		t.Fatalf("buildConfigValidated: %v", err)
 	}

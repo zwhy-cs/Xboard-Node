@@ -14,7 +14,6 @@ import (
 type PanelControlPlane struct {
 	cfg    config.PanelConfig
 	wsCfg  config.WSConfig
-	kcfg   config.KernelConfig
 	client *panel.Client
 }
 
@@ -22,19 +21,15 @@ type panelPushClient struct {
 	inner *panel.WSClient
 }
 
-func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kcfg config.KernelConfig) *PanelControlPlane {
+func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig) *PanelControlPlane {
 	return &PanelControlPlane{
 		cfg:    panelCfg,
 		wsCfg:  wsCfg,
-		kcfg:   kcfg,
 		client: panel.NewClient(panelCfg),
 	}
 }
 
-func (p *PanelControlPlane) SupportsPolling() bool       { return true }
-func (p *PanelControlPlane) SupportsDiscovery() bool     { return true }
-func (p *PanelControlPlane) SupportsReporting() bool     { return true }
-func (p *PanelControlPlane) SupportsDeviceReports() bool { return true }
+func (p *PanelControlPlane) SupportsDiscovery() bool { return true }
 
 func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error) {
 	hs, err := p.client.Handshake()
@@ -67,7 +62,7 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	if bootstrap.PullInterval == 0 && configSnapshot.BaseConfig.PullInterval > 0 {
 		bootstrap.PullInterval = configSnapshot.BaseConfig.PullInterval
 	}
-	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
+	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot)
 	if err != nil {
 		p.client.ResetETags()
 		return Bootstrap{}, fmt.Errorf("initial config normalize: %w", err)
@@ -77,38 +72,41 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 }
 
 func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfig()
+	return pollPanelClient(ctx, p.client, "poll")
+}
+
+func pollPanelClient(ctx context.Context, client *panel.Client, label string) (Snapshot, error) {
+	configSnapshot, err := client.GetConfig()
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("poll config: %w", err)
+		return Snapshot{}, fmt.Errorf("%s config: %w", label, err)
 	}
-	users, err := p.client.GetUsers()
+	users, err := client.GetUsers()
 	if err != nil {
 		if configSnapshot != nil {
-			p.client.ResetConfigETag()
+			client.ResetConfigETag()
 		}
-		return Snapshot{}, fmt.Errorf("poll users: %w", err)
+		return Snapshot{}, fmt.Errorf("%s users: %w", label, err)
 	}
 	select {
 	case <-ctx.Done():
 		if configSnapshot != nil {
-			p.client.ResetConfigETag()
+			client.ResetConfigETag()
 		}
 		if users != nil {
-			p.client.ResetUserETag()
+			client.ResetUserETag()
 		}
 		return Snapshot{}, ctx.Err()
 	default:
 	}
 	userSpecs := model.UserSpecsFromPanel(users)
-	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
+	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot)
 	if err != nil {
 		if configSnapshot != nil {
-			p.client.ResetConfigETag()
+			client.ResetConfigETag()
 		}
-		// Return any freshly fetched users alongside the validation error so
-		// callers can still revoke/rotate user credentials (e.g. subscription
-		// resets) instead of letting an invalid node config block user sync.
-		return Snapshot{Users: userSpecs}, fmt.Errorf("poll config normalize: %w", err)
+		// Return freshly fetched users alongside the validation error so invalid
+		// node config never blocks user revocation / subscription resets.
+		return Snapshot{Users: userSpecs}, fmt.Errorf("%s config normalize: %w", label, err)
 	}
 	snap := Snapshot{Config: nodeSpec, Users: userSpecs}
 	if configSnapshot != nil {
@@ -166,7 +164,7 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 		p.cfg.NodeID,
 		cfg,
 		func(event panel.WSEvent) {
-			translated, err := TranslateWSEvent(event, p.kcfg)
+			translated, err := TranslateWSEvent(event)
 			if err != nil {
 				nlog.Core().Warn("invalid ws event config, dropping event", "type", event.Type, "error", err)
 				return
@@ -192,11 +190,11 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 	return &panelPushClient{inner: inner}
 }
 
-func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, error) {
-	translated := Event{Type: EventType(event.Type), DeltaAction: event.DeltaAction, DeviceUsers: event.DeviceUsers}
+func TranslateWSEvent(event panel.WSEvent) (Event, error) {
+	translated := Event{Type: EventType(event.Type), DeltaAction: event.DeltaAction}
 	if event.Config != nil {
 		var err error
-		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config, kcfg)
+		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config)
 		if err != nil {
 			return Event{}, fmt.Errorf("translate node config: %w", err)
 		}

@@ -5,12 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	stdnet "net"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
 	appDns "github.com/xtls/xray-core/app/dns"
@@ -22,11 +19,6 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
 )
-
-var testKernelCfg = config.KernelConfig{
-	Type:     "xray",
-	LogLevel: "warn",
-}
 
 var testUsersPanel = []panel.User{
 	{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
@@ -45,51 +37,26 @@ func testRouteRules(r []panel.RouteRule) []model.RouteRule {
 }
 
 func TestBuildConfig_OutboundPriority(t *testing.T) {
-	kcfg := config.KernelConfig{
-		LogLevel: "info",
-		CustomOutbound: []map[string]any{
-			{"tag": "block", "protocol": "dns"}, // Local static override
-		},
-	}
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
 		ServerPort: 111,
 		Cipher:     "aes-128-gcm",
 		CustomOutbounds: []panel.OutboundConfig{
-			{Tag: "direct", Protocol: "socks", Settings: map[string]any{"address": "1.2.3.4"}}, // Panel override
+			{Tag: "direct", Protocol: "socks", Settings: map[string]any{"address": "1.2.3.4"}},
+			{Tag: "block", Protocol: "dns"},
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers)
+	cfg := buildConfig(testNodeSpec(nc), testUsers)
 	outbounds := cfg["outbounds"].([]M)
-
-	// Since we overrode both 'direct' and 'block', the result should contain
-	// exactly these two custom outbounds, without auto-generated defaults.
 	if len(outbounds) != 2 {
 		t.Errorf("outbounds: got %d, want 2", len(outbounds))
 	}
-
-	foundDirect := false
-	foundBlock := false
-
-	for _, o := range outbounds {
-		tag := o["tag"].(string)
-		if tag == "direct" {
-			foundDirect = true
-			if o["protocol"] != "socks" {
-				t.Errorf("expected 'direct' protocol to be 'socks' (panel priority), got %v", o["protocol"])
-			}
-		}
-		if tag == "block" {
-			foundBlock = true
-			if o["protocol"] != "dns" {
-				t.Errorf("expected 'block' protocol to be 'dns' (static config priority), got %v", o["protocol"])
-			}
-		}
+	if outbounds[0]["tag"] != "direct" || outbounds[0]["protocol"] != "socks" {
+		t.Errorf("unexpected direct outbound: %+v", outbounds[0])
 	}
-
-	if !foundDirect || !foundBlock {
-		t.Errorf("missing outbounds: direct=%v, block=%v", foundDirect, foundBlock)
+	if outbounds[1]["tag"] != "block" || outbounds[1]["protocol"] != "dns" {
+		t.Errorf("unexpected block outbound: %+v", outbounds[1])
 	}
 }
 
@@ -135,7 +102,7 @@ func TestBuildConfig_SupportedProtocols_ValidJSON(t *testing.T) {
 
 	for _, tc := range protocols {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers)
+			cfg := buildConfig(testNodeSpec(&tc.nc), testUsers)
 
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -174,7 +141,7 @@ func TestBuildConfig_RejectsUnsupportedProtocolsAndNonRealityVLESS(t *testing.T)
 		{Protocol: "vless", ServerPort: 443, TLS: 1},
 	}
 	for _, nc := range unsupported {
-		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+		cfg := buildConfig(testNodeSpec(&nc), testUsers)
 		if _, ok := cfg["inbounds"]; ok {
 			t.Errorf("expected no inbound for unsupported protocol=%s tls=%d", nc.Protocol, nc.TLS)
 		}
@@ -195,7 +162,7 @@ func TestBuildConfig_OutboundProxyTagUsesDialerProxy(t *testing.T) {
 			},
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	outbounds := cfg["outbounds"].([]M)
 	var relay M
 	for _, ob := range outbounds {
@@ -230,7 +197,7 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 			"server_name": "example.com",
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -253,7 +220,7 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 }
 
 func TestBuildRouting_Default(t *testing.T) {
-	routing := buildRouting(nil, nil, nil)
+	routing := buildRouting(nil, nil)
 	if routing["domainStrategy"] != "AsIs" {
 		t.Fatalf("domainStrategy = %v, want AsIs", routing["domainStrategy"])
 	}
@@ -287,7 +254,7 @@ func TestBuildRouting_WithRules(t *testing.T) {
 		},
 	}
 
-	routing := buildRouting(testRouteRules(rules), nil, nil)
+	routing := buildRouting(testRouteRules(rules), nil)
 	xrayRules := routing["rules"].([]M)
 
 	// 2 domain rules + 1 IP rule = 3 (no extra hardcoded default rules)
@@ -322,65 +289,6 @@ func TestBuildRouting_WithRules(t *testing.T) {
 	}
 }
 
-func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
-	customRules := []model.CustomRouteRule{
-		{
-			Name: "proxy-web",
-			Match: model.RouteMatch{
-				Domains:        []string{"full.example.com"},
-				DomainSuffixes: []string{"example.org"},
-				Ports:          []string{"80", "443-445"},
-				Networks:       []string{"tcp", "udp"},
-				SourceCIDRs:    []string{"192.168.1.0/24"},
-				SourcePorts:    []string{"1000:1002"},
-			},
-			Action: model.RouteAction{Type: "route", Target: "warp-jp"},
-		},
-	}
-
-	routing := buildRouting(nil, customRules, nil)
-	xrayRules := routing["rules"].([]M)
-	// 1 combined custom rule (AND semantics)
-	if len(xrayRules) != 1 {
-		t.Fatalf("expected 1 rule, got %d", len(xrayRules))
-	}
-	r := xrayRules[0]
-	if r["outboundTag"] != "warp-jp" {
-		t.Fatalf("expected first custom outbound warp-jp, got %v", r["outboundTag"])
-	}
-	if got := r["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
-		t.Fatalf("unexpected custom domains: %v", got)
-	}
-	if got := r["port"]; got != "80,443-445" {
-		t.Fatalf("unexpected port matcher: %v", got)
-	}
-	if got := r["network"]; got != "tcp,udp" {
-		t.Fatalf("unexpected network matcher: %v", got)
-	}
-	if got := r["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
-		t.Fatalf("unexpected source cidr matcher: %v", got)
-	}
-	if got := r["sourcePort"]; got != "1000-1002" {
-		t.Fatalf("unexpected source port matcher: %v", got)
-	}
-}
-
-func TestBuildRouting_StructuredCustomRulesRemainFirst(t *testing.T) {
-	raw := []map[string]any{{"type": "field", "domain": []string{"keyword:raw"}, "outboundTag": "raw-tag"}}
-	custom := []model.CustomRouteRule{{
-		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
-		Action: model.RouteAction{Type: "direct"},
-	}}
-	routing := buildRouting(nil, custom, raw)
-	xrayRules := routing["rules"].([]M)
-	if xrayRules[0]["outboundTag"] != "direct" {
-		t.Fatalf("expected structured rule first, got %v", xrayRules[0]["outboundTag"])
-	}
-	if xrayRules[1]["outboundTag"] != "raw-tag" {
-		t.Fatalf("expected raw custom rule second, got %v", xrayRules[1]["outboundTag"])
-	}
-}
-
 func TestBuildConfig_LogLevel(t *testing.T) {
 	inputs := []string{"debug", "info", "warn", "warning", "error", "none", ""}
 	for _, in := range inputs {
@@ -389,15 +297,14 @@ func TestBuildConfig_LogLevel(t *testing.T) {
 				t.Errorf("xrayLogLevel(%q) = %q, want warning", in, got)
 			}
 			nc := panel.NodeConfig{
-				Protocol:       "shadowsocks",
-				ServerPort:     8388,
-				Cipher:         "aes-128-gcm",
-				KernelLogLevel: in,
+				Protocol:   "shadowsocks",
+				ServerPort: 8388,
+				Cipher:     "aes-128-gcm",
 			}
-			cfg := buildConfig(config.KernelConfig{Type: "xray", LogLevel: in}, testNodeSpec(&nc), testUsers)
+			cfg := buildConfig(testNodeSpec(&nc), testUsers)
 			logCfg := cfg["log"].(M)
 			if logCfg["loglevel"] != "warning" {
-				t.Errorf("buildConfig(LogLevel=%q) log.loglevel = %v, want warning", in, logCfg["loglevel"])
+				t.Errorf("buildConfig log.loglevel = %v, want warning", logCfg["loglevel"])
 			}
 			if logCfg["error"] != "" || logCfg["access"] != "" {
 				t.Errorf("buildConfig log console outputs = (error=%v, access=%v), want (\"\", \"\")", logCfg["error"], logCfg["access"])
@@ -412,7 +319,7 @@ func TestBuildConfig_StatsEnabled(t *testing.T) {
 		ServerPort: 10086,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -442,7 +349,7 @@ func TestBuildConfig_Shadowsocks_MultiUserTraditional(t *testing.T) {
 		ServerPort: 8388,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -475,7 +382,7 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 		Cipher:     "2022-blake3-aes-128-gcm",
 		ServerKey:  "server-key",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -508,7 +415,7 @@ func TestBuildConfig_RealityServerPort(t *testing.T) {
 			"server_port": "8443",
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	inbounds := cfg["inbounds"].([]M)
 	ss := inbounds[0]["streamSettings"].(M)
 	reality := ss["realitySettings"].(M)
@@ -545,7 +452,7 @@ func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
 			},
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	routing := cfg["routing"].(M)
 	rules := routing["rules"].([]M)
 
@@ -578,24 +485,6 @@ func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
 }
 
 func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
-	dir := t.TempDir()
-	customPath := filepath.Join(dir, "custom.json")
-	customJSON := `{
-		"dns": {"servers": ["1.1.1.1"], "queryStrategy": "UseIP"},
-		"outbounds": [
-			{"protocol": "freedom", "tag": "extra-direct", "settings": {"domainStrategy": "UseIPv6"}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv6"}}},
-			{"protocol": "freedom", "tag": "extra-direct-2", "settings": {"targetStrategy": "UseIPv6"}}
-		]
-	}`
-	if err := os.WriteFile(customPath, []byte(customJSON), 0o644); err != nil {
-		t.Fatalf("write custom config: %v", err)
-	}
-
-	kcfg := config.KernelConfig{
-		Type:         "xray",
-		LogLevel:     "warn",
-		CustomConfig: customPath,
-	}
 	nc := panel.NodeConfig{
 		Protocol:   "vless",
 		ServerPort: 443,
@@ -604,9 +493,13 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 			"private_key": "test-pk",
 			"server_name": "example.com",
 		},
+		CustomOutbounds: []panel.OutboundConfig{
+			{Tag: "extra-direct", Protocol: "freedom", Settings: map[string]any{"domainStrategy": "UseIPv6"}},
+			{Tag: "extra-direct-2", Protocol: "freedom", Settings: map[string]any{"targetStrategy": "UseIPv6"}},
+		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 
 	dnsCfg, ok := cfg["dns"].(M)
 	if !ok {
@@ -666,7 +559,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 		Cipher:     "2022-blake3-aes-128-gcm",
 		ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg := buildConfig(testNodeSpec(&nc), testUsers)
 	ib := cfg["inbounds"].([]M)[0]
 
 	if _, hasSniffing := ib["sniffing"]; hasSniffing {
@@ -718,7 +611,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 	ncWithRules.Routes = []panel.RouteRule{
 		{ID: 1, Match: []string{"*.example.com"}, Action: "block"},
 	}
-	cfg2 := buildConfig(testKernelCfg, testNodeSpec(&ncWithRules), testUsers)
+	cfg2 := buildConfig(testNodeSpec(&ncWithRules), testUsers)
 	ib2 := cfg2["inbounds"].([]M)[0]
 
 	sniff, ok := ib2["sniffing"].(M)
@@ -753,7 +646,7 @@ func TestBuildConfig_RealityTransportEnforcement(t *testing.T) {
 					"server_name": "www.example.com",
 				},
 			}
-			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+			cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 			if err != nil {
 				t.Fatalf("expected transport %q to succeed, got error: %v", allowed, err)
 			}
@@ -779,7 +672,7 @@ func TestBuildConfig_RealityTransportEnforcement(t *testing.T) {
 					"server_name": "www.example.com",
 				},
 			}
-			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+			cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 			if err == nil {
 				t.Fatalf("expected REALITY transport %q to fail buildConfigValidated", rejected)
 			}
@@ -805,7 +698,7 @@ func TestBuildConfig_RealityShortIDsAndDerivedServerNames(t *testing.T) {
 				"dest":        "www.microsoft.com:443",
 			},
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+		cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -843,7 +736,7 @@ func TestBuildConfig_RealityShortIDsAndDerivedServerNames(t *testing.T) {
 				"server_port": "8443",
 			},
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+		cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -877,7 +770,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			Cipher:     " 2022-BLAKE3-AES-128-GCM ",
 			ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+		cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -893,7 +786,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     " AES-256-GCM ",
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+		cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -910,7 +803,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			Cipher:     "2022-blake3-chacha20-poly1305",
 			ServerKey:  base64.StdEncoding.EncodeToString(make([]byte, 32)),
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
+		if _, err := buildConfigValidated(testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected 2022-blake3-chacha20-poly1305 to be rejected")
 		}
 	})
@@ -921,7 +814,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     "2022-blake3-aes-128-gcm",
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
+		if _, err := buildConfigValidated(testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected SS2022 without server_key to be rejected")
 		}
 	})
@@ -932,7 +825,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     "aes-128-cfb",
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
+		if _, err := buildConfigValidated(testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected unknown cipher aes-128-cfb to be rejected")
 		}
 	})
@@ -957,7 +850,7 @@ func TestBuildConfig_DirectAlwaysFirstAndAllDomainOutboundsForceIPv4(t *testing.
 		},
 	}
 
-	cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+	cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 	if err != nil {
 		t.Fatalf("buildConfigValidated: %v", err)
 	}
@@ -1024,7 +917,7 @@ func TestBuildConfig_VLESSFlowFilteredByTransport(t *testing.T) {
 					"server_name": "www.example.com",
 				},
 			}
-			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+			cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 			if err != nil {
 				t.Fatalf("buildConfigValidated(%s): %v", tc.network, err)
 			}
@@ -1039,18 +932,6 @@ func TestBuildConfig_VLESSFlowFilteredByTransport(t *testing.T) {
 }
 
 func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
-	sharedOutbound := map[string]any{
-		"tag":      "extra-direct",
-		"protocol": "freedom",
-		"settings": map[string]any{
-			"domainStrategy": "UseIPv6",
-		},
-	}
-	kcfg := config.KernelConfig{
-		Type:           "xray",
-		LogLevel:       "info",
-		CustomOutbound: []map[string]any{sharedOutbound},
-	}
 	panelOutboundSettings := map[string]any{
 		"domainStrategy": "UseIPv6",
 	}
@@ -1069,7 +950,7 @@ func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
-				if _, err := buildConfigValidated(kcfg, nc, testUsers); err != nil {
+				if _, err := buildConfigValidated(nc, testUsers); err != nil {
 					t.Errorf("buildConfigValidated error: %v", err)
 				}
 			}
@@ -1077,12 +958,6 @@ func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
 	}
 	wg.Wait()
 
-	if _, hasSS := sharedOutbound["streamSettings"]; hasSS {
-		t.Fatalf("shared CustomOutbound map was mutated in-place: %+v", sharedOutbound)
-	}
-	if sharedOutbound["settings"].(map[string]any)["domainStrategy"] != "UseIPv6" {
-		t.Fatalf("shared CustomOutbound.settings was mutated in-place: %+v", sharedOutbound["settings"])
-	}
 	if panelOutboundSettings["domainStrategy"] != "UseIPv6" {
 		t.Fatalf("panel CustomOutbounds.Settings was mutated in-place: %+v", panelOutboundSettings)
 	}
@@ -1091,19 +966,18 @@ func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
 func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	nc := panel.NodeConfig{
-		Protocol:       "vless",
-		ServerPort:     14460,
-		Network:        "tcp",
-		TLS:            2,
-		Flow:           "xtls-rprx-vision",
-		KernelLogLevel: "debug", // must be ignored; xray loglevel stays warning
+		Protocol:   "vless",
+		ServerPort: 14460,
+		Network:    "tcp",
+		TLS:        2,
+		Flow:       "xtls-rprx-vision",
 		TLSSettings: map[string]interface{}{
 			"private_key": validPK,
 			"server_name": "www.example.com",
 		},
 	}
 
-	cfg, err := buildConfigValidated(config.KernelConfig{Type: "xray", LogLevel: "info"}, testNodeSpec(&nc), testUsers)
+	cfg, err := buildConfigValidated(testNodeSpec(&nc), testUsers)
 	if err != nil {
 		t.Fatalf("buildConfigValidated: %v", err)
 	}

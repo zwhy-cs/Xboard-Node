@@ -20,7 +20,6 @@ const (
 	WSEventSyncConfig    = "sync.config"
 	WSEventSyncUsers     = "sync.users"
 	WSEventSyncUserDelta = "sync.user.delta"
-	WSEventSyncDevices   = "sync.devices"   // panel → node: global device state
 	WSEventSyncNodes     = "sync.nodes"     // panel → machine: node list changed
 	WSEventReportDevices = "report.devices" // node → panel: report device snapshot
 )
@@ -32,13 +31,8 @@ type WSEvent struct {
 	Users       []User
 	DeltaAction string // "add" or "remove" (only for sync.user.delta)
 	DeltaUsers  []User // users affected by the delta
-
-	// Device sync fields
-	DeviceUsers map[int][]string // userID -> IPs (for sync.devices)
 	NodeID      int
-
-	// Machine node discovery fields (for sync.nodes)
-	Nodes []MachineNode
+	Nodes       []MachineNode
 }
 
 // WSStatusChange notifies the service when WS connectivity changes.
@@ -71,13 +65,6 @@ type syncUserDeltaPayload struct {
 	Users     []User `json:"users"`
 	Timestamp int64  `json:"timestamp"`
 	NodeID    int    `json:"node_id"`
-}
-
-// syncDevicesPayload carries global device state from panel.
-type syncDevicesPayload struct {
-	Users     map[int][]string `json:"users"`
-	Timestamp int64            `json:"timestamp"`
-	NodeID    int              `json:"node_id"`
 }
 
 // syncNodesPayload carries the updated node list for a machine.
@@ -349,19 +336,7 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
 
-	case WSEventSyncConfig:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUsers:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUserDelta:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncDevices:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncNodes:
+	case WSEventSyncConfig, WSEventSyncUsers, WSEventSyncUserDelta, WSEventSyncNodes:
 		w.handleDataEvent(msg)
 
 	default:
@@ -433,16 +408,6 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.DeltaUsers = p.Users
 		event.NodeID = p.NodeID
 
-	case WSEventSyncDevices:
-		nlog.Core().Debug("ws sync devices event received")
-		var p syncDevicesPayload
-		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
-			return
-		}
-		event.DeviceUsers = p.Users
-		event.NodeID = p.NodeID
-
 	case WSEventSyncNodes:
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
@@ -487,55 +452,14 @@ func (w *WSClient) SendPong() bool {
 
 // SendDeviceReport sends local device snapshot to panel via WS.
 func (w *WSClient) SendDeviceReport(devices map[int][]string) {
-	w.SendDeviceReportForNode(0, devices)
-}
-
-// SendDeviceReportForNode sends a device report tagged with a specific node_id.
-// nodeID == 0 omits the field (legacy single-node mode).
-func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
 	if !w.connected.Load() {
 		return
 	}
-
-	var payload interface{}
-	if nodeID > 0 {
-		payload = map[string]interface{}{"node_id": nodeID, "devices": devices}
-	} else {
-		payload = devices
-	}
-
-	d, err := json.Marshal(payload)
+	d, err := json.Marshal(devices)
 	if err != nil {
 		return
 	}
-	msg := wsMessage{
-		Event:     WSEventReportDevices,
-		Data:      d,
-		Timestamp: time.Now().Unix(),
-	}
-
-	if !w.enqueueWrite(msg) {
-		nlog.Core().Warn("ws write channel full or closed, skipping device report")
-	}
-}
-
-// SendNodeStatus sends a node.status event with the given node_id (machine mode).
-func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
-	if !w.connected.Load() || stats == nil {
-		return
-	}
-	if nodeID > 0 {
-		stats["node_id"] = nodeID
-	}
-	data, _ := json.Marshal(stats)
-	msg := wsMessage{
-		Event:     "node.status",
-		Data:      data,
-		Timestamp: time.Now().Unix(),
-	}
-	if !w.enqueueWrite(msg) {
-		nlog.Core().Warn("ws write channel full or closed, skipping node status")
-	}
+	w.SendRaw(WSEventReportDevices, d)
 }
 
 // SendRaw sends a raw message to the panel via WebSocket.

@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -106,30 +104,18 @@ func ensureDirectOutboundFirst(outbounds []M) []M {
 	}}, outbounds...)
 }
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) M {
-	cfg, _ := buildConfigValidated(kcfg, nc, users)
+func buildConfig(nc *model.NodeSpec, users []model.UserSpec) M {
+	cfg, _ := buildConfigValidated(nc, users)
 	return cfg
 }
 
-func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
+func buildConfigValidated(nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	var outbounds []M
 	tags := make(map[string]bool)
 
-	// Panel-defined custom outbounds (structured, converted to Xray native)
 	for _, co := range nc.CustomOutbounds {
 		outbounds = append(outbounds, outboundConfigToXray(co))
 		tags[strings.ToLower(strings.TrimSpace(co.Tag))] = true
-	}
-
-	// Static outbounds from local config file (deep-cloned so shared multi-node/machine
-	// KernelConfig maps are never mutated in-place by enforceOutboundsIPv4).
-	for _, co := range kcfg.CustomOutbound {
-		cloned := deepCloneMap(co)
-		tag, _ := cloned["tag"].(string)
-		if tag != "" {
-			tags[strings.ToLower(strings.TrimSpace(tag))] = true
-		}
-		outbounds = append(outbounds, cloned)
 	}
 
 	// Ensure "direct" always exists and sits at outbounds[0] (default fallback).
@@ -140,7 +126,7 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
 	}
 
-	routingCfg := buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	routingCfg := buildRouting(nc.Routes, nc.CustomRoutes)
 
 	// Auto-add default "dns-out" outbound if any panel route targets it and it wasn't defined.
 	if !tags["dns-out"] && routingUsesOutbound(routingCfg, "dns-out") {
@@ -151,7 +137,7 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 
 	cfg := M{
 		"log": M{
-			"loglevel": xrayLogLevel(kcfg.LogLevel),
+			"loglevel": fixedXrayLogLevel,
 			"error":    "",
 			"access":   "",
 		},
@@ -177,6 +163,16 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 
 	inbound, inboundErr := buildInbound(nc, users)
 	if inbound != nil {
+		// Enable route-only sniffing only when routing rules exist so domain-based
+		// rules match IP-addressed client traffic without adding sniffing overhead
+		// on default direct-only nodes.
+		if routingHasRules(cfg["routing"]) {
+			inbound["sniffing"] = M{
+				"enabled":      true,
+				"destOverride": []string{"http", "tls", "quic"},
+				"routeOnly":    true,
+			}
+		}
 		cfg["inbounds"] = []M{inbound}
 	} else {
 		nlog.Core().Warn("xray: unsupported or invalid inbound configuration — node will not accept connections",
@@ -186,27 +182,6 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 			"supported", "vless (reality), shadowsocks")
 	}
 
-	mergeCustomXray(cfg, kcfg)
-
-	// Enable route-only sniffing only when routing rules exist so domain-based
-	// rules match IP-addressed client traffic without adding sniffing overhead
-	// or server-first protocol delays on default direct-only nodes.
-	if inbound != nil && routingHasRules(cfg["routing"]) {
-		inbound["sniffing"] = M{
-			"enabled":      true,
-			"destOverride": []string{"http", "tls", "quic"},
-			"routeOnly":    true,
-		}
-	}
-
-	// Re-enforce fixed DNS, direct-first ordering, and IPv4-only outbound strategy
-	// after any custom merge.
-	cfg["dns"] = fixedDNSConfig()
-	if obs, ok := cfg["outbounds"].([]M); ok {
-		obs = ensureDirectOutboundFirst(obs)
-		enforceOutboundsIPv4(obs)
-		cfg["outbounds"] = obs
-	}
 	return cfg, inboundErr
 }
 
@@ -260,91 +235,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 	return m
 }
 
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
-}
-
-// mergeCustomXray deep-merges a custom Xray config file into the generated config.
-// Merge strategy:
-//   - dns: ignored (fixed globally to IPv4-only Google DoH)
-//   - outbounds: custom entries appended
-//   - routing.rules: custom rules prepended (matched first)
-//   - other top-level keys (api, transport, etc.): custom overrides
-//   - inbounds, log, stats, policy: protected (panel-managed, authoritative)
-func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom xray config", "error", err)
-		return
-	}
-	if custom == nil {
-		return
-	}
-
-	// dns is enforced globally (IPv4-only, Google DoH); ignore overrides.
-	if _, ok := custom["dns"]; ok {
-		nlog.Core().Warn("custom xray config dns block ignored: DNS is fixed to IPv4-only Google DoH (https+local://8.8.8.8/dns-query, https+local://8.8.4.4/dns-query)")
-	}
-
-	// outbounds — append deep-cloned custom entries
-	if v, ok := custom["outbounds"]; ok {
-		if existing, ok := cfg["outbounds"].([]M); ok {
-			merged := kernel.MergeAppendList(nil, v)
-			cloned := make([]M, 0, len(merged))
-			for _, item := range merged {
-				cloned = append(cloned, deepCloneMap(item))
-			}
-			cfg["outbounds"] = append(existing, cloned...)
-		}
-	}
-
-	// routing — merge sub-fields
-	if customRouting, ok := custom["routing"]; ok {
-		if customRoutingMap, ok := customRouting.(map[string]any); ok {
-			mergeCustomXrayRouting(cfg, customRoutingMap)
-		}
-	}
-
-	// other top-level keys — custom overrides, protecting panel-managed sections
-	protected := map[string]bool{
-		"inbounds": true, "outbounds": true, "routing": true,
-		"dns": true, "log": true, "stats": true, "policy": true,
-	}
-	for k, v := range custom {
-		if !protected[k] {
-			cfg[k] = v
-		}
-	}
-}
-
-func mergeCustomXrayRouting(cfg M, customRouting map[string]any) {
-	routing, ok := cfg["routing"].(M)
-	if !ok {
-		routing = M{}
-		cfg["routing"] = routing
-	}
-
-	// rules — custom rules prepended (so they match before panel rules)
-	if v, ok := customRouting["rules"]; ok {
-		if existing, ok := routing["rules"].([]M); ok {
-			routing["rules"] = kernel.MergePrependList(existing, v)
-		}
-	}
-
-	// domainStrategy, balancers, etc. — custom overrides
-	for k, v := range customRouting {
-		if k == "rules" {
-			continue
-		}
-		routing[k] = v
-	}
-}
-
-// xrayLogLevel always enforces "warning" for xray-core runtime logging so
-// neither local config nor panel overrides can alter xray verbosity.
+// xrayLogLevel always returns "warning" for xray-core runtime logging.
 func xrayLogLevel(_ string) string {
 	return fixedXrayLogLevel
 }
@@ -870,20 +761,10 @@ func parseStringSlice(v any) []string {
 
 // buildRouting produces Xray's routing object using Xray's official default
 // configuration (domainStrategy: "AsIs", rules: [], unmatched traffic falls
-// through to the first outbound). Panel and custom rules are appended only
-// when explicitly configured.
-func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any) M {
-	xrayRules := make([]M, 0, len(customRouteRules)+len(customRules)+len(rules))
+// through to the first outbound). Panel rules are appended only when configured.
+func buildRouting(rules []model.RouteRule, customRules []map[string]any) M {
+	xrayRules := make([]M, 0, len(customRules)+len(rules))
 
-	// Structured custom routes take the highest priority for panel-managed overrides.
-	for _, rule := range customRouteRules {
-		if rule.Disabled {
-			continue
-		}
-		xrayRules = append(xrayRules, compileCustomRouteRule(rule)...)
-	}
-
-	// Raw custom routes remain the escape hatch, below structured rules.
 	for _, cr := range customRules {
 		xrayRules = append(xrayRules, deepCloneMap(cr))
 	}
@@ -965,96 +846,6 @@ func hasXrayDomainPrefix(s string) bool {
 		}
 	}
 	return false
-}
-
-// compileCustomRouteRule compiles a structured CustomRouteRule into a single
-// Xray field rule so that multiple match conditions (e.g. ip_cidrs + ports)
-// combine with AND semantics as expected.
-func compileCustomRouteRule(rule model.CustomRouteRule) []M {
-	outbound := xrayOutboundForAction(rule.Action)
-	entry := M{
-		"type":        "field",
-		"outboundTag": outbound,
-	}
-	matched := false
-
-	if len(rule.Match.Domains) > 0 || len(rule.Match.DomainSuffixes) > 0 {
-		domains := make([]string, 0, len(rule.Match.Domains)+len(rule.Match.DomainSuffixes))
-		for _, value := range rule.Match.Domains {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				continue
-			}
-			domains = append(domains, value)
-		}
-		for _, value := range rule.Match.DomainSuffixes {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				continue
-			}
-			if hasXrayDomainPrefix(value) {
-				domains = append(domains, value)
-			} else {
-				domains = append(domains, "domain:"+strings.TrimPrefix(value, "*."))
-			}
-		}
-		if len(domains) > 0 {
-			entry["domain"] = domains
-			matched = true
-		}
-	}
-	if len(rule.Match.IPCIDRs) > 0 {
-		entry["ip"] = copyStrings(rule.Match.IPCIDRs)
-		matched = true
-	}
-	if len(rule.Match.Ports) > 0 {
-		entry["port"] = normalizeXrayPorts(rule.Match.Ports)
-		matched = true
-	}
-	if len(rule.Match.Networks) > 0 {
-		entry["network"] = strings.Join(rule.Match.Networks, ",")
-		matched = true
-	}
-	if len(rule.Match.SourceCIDRs) > 0 {
-		entry["source"] = copyStrings(rule.Match.SourceCIDRs)
-		matched = true
-	}
-	if len(rule.Match.SourcePorts) > 0 {
-		entry["sourcePort"] = normalizeXrayPorts(rule.Match.SourcePorts)
-		matched = true
-	}
-	if !matched {
-		return nil
-	}
-	return []M{entry}
-}
-
-// normalizeXrayPorts converts port specs (allowing ":" or "-" range delimiters)
-// to Xray's comma-separated "port,start-end" syntax.
-func normalizeXrayPorts(ports []string) string {
-	normalized := make([]string, 0, len(ports))
-	for _, p := range ports {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		normalized = append(normalized, strings.ReplaceAll(p, ":", "-"))
-	}
-	return strings.Join(normalized, ",")
-}
-
-func xrayOutboundForAction(action model.RouteAction) string {
-	switch action.Type {
-	case "direct":
-		return "direct"
-	case "route":
-		if action.Target != "" {
-			return action.Target
-		}
-		return "block"
-	default:
-		return "block"
-	}
 }
 
 func copyStrings(src []string) []string {

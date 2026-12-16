@@ -91,7 +91,9 @@ func TestEnqueueSyncNodesCoalescesToLatestOrder(t *testing.T) {
 func TestOnWSStatusReconnectRequestsRediscover(t *testing.T) {
 	o := newTestOrchestrator()
 	statusCh := make(chan controlplane.StatusChange, 1)
-	o.registerNode(5, statusCh)
+	o.eventsMu.Lock()
+	o.statuses[5] = statusCh
+	o.eventsMu.Unlock()
 
 	o.onWSStatus(panel.WSStatusChange{Connected: true})
 
@@ -376,7 +378,9 @@ func TestWSDiscoveryRediscoversAfterLongDisconnect(t *testing.T) {
 func TestOnWSStatusForIgnoresStaleClient(t *testing.T) {
 	o := newTestOrchestrator()
 	statusCh := make(chan controlplane.StatusChange, 4)
-	o.registerNode(1, statusCh)
+	o.eventsMu.Lock()
+	o.statuses[1] = statusCh
+	o.eventsMu.Unlock()
 
 	staleWS := panel.NewWSClient("ws://127.0.0.1:1", "tok", 0, panel.WSClientConfig{MachineID: 1}, nil, nil, nil)
 	activeWS := panel.NewWSClient("ws://127.0.0.1:2", "tok", 0, panel.WSClientConfig{MachineID: 1}, nil, nil, nil)

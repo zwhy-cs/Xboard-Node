@@ -208,17 +208,6 @@ func TestXrayDispatcherFallsBackToUserSpeedLimit(t *testing.T) {
 	}
 }
 
-func TestXrayCapabilities(t *testing.T) {
-	x := New(config.KernelConfig{Type: "xray"})
-	caps := x.Capabilities()
-	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking || !caps.ForceCloseUser {
-		t.Fatalf("unexpected positive xray capabilities: %+v", caps)
-	}
-	if caps.ForceCloseConnection {
-		t.Fatalf("unexpected force-close-connection xray capability: %+v", caps)
-	}
-}
-
 func TestXrayToMemoryUserSS2022AndVLESS(t *testing.T) {
 	u := model.UserSpec{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
 
@@ -899,7 +888,7 @@ func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
 			initialUsers := []model.UserSpec{{ID: 1, UUID: oldUUID}}
 			rotatedUsers := []model.UserSpec{{ID: 1, UUID: newUUID}}
 
-			cfg, err := buildConfigValidated(config.KernelConfig{Type: "xray", LogLevel: "warn"}, tc.nc, initialUsers)
+			cfg, err := buildConfigValidated(tc.nc, initialUsers)
 			if err != nil {
 				t.Fatalf("buildConfigValidated: %v", err)
 			}

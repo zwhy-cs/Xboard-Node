@@ -12,7 +12,6 @@ const (
 	EventSyncConfig    EventType = "sync.config"
 	EventSyncUsers     EventType = "sync.users"
 	EventSyncUserDelta EventType = "sync.user.delta"
-	EventSyncDevices   EventType = "sync.devices"
 )
 
 type Event struct {
@@ -21,7 +20,6 @@ type Event struct {
 	Users       []model.UserSpec
 	DeltaAction string
 	DeltaUsers  []model.UserSpec
-	DeviceUsers map[int][]string
 }
 
 type StatusChange struct {
@@ -72,15 +70,12 @@ type Source interface {
 	Poll(ctx context.Context) (Snapshot, error)
 	Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (PushClient, error)
 	Metrics() APIMetrics
-	SupportsPolling() bool
 	SupportsDiscovery() bool
 }
 
 type Sink interface {
 	Report(payload ReportPayload) error
 	ReportDevices(push PushClient, devices map[int][]string)
-	SupportsReporting() bool
-	SupportsDeviceReports() bool
 }
 
 type ControlPlane interface {

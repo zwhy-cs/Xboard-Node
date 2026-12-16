@@ -3,13 +3,11 @@ package service
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"golang.org/x/time/rate"
@@ -34,13 +32,9 @@ type fakeKernel struct {
 	onAddUsers    func([]model.UserSpec)
 	onRemoveUsers func([]model.UserSpec)
 
-	speedLimitFunc  func(string) *rate.Limiter
-	deviceLimitFunc func(string) (int, bool)
+	speedLimitFunc func(string) *rate.Limiter
 }
 
-func (f *fakeKernel) Name() string        { return "fake" }
-func (f *fakeKernel) Protocols() []string { return []string{"vless", "shadowsocks"} }
-func (f *fakeKernel) Capabilities() kernel.Capabilities { return kernel.Capabilities{} }
 func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	_, _ = nodeConfig, users
 	f.startCalls++
@@ -91,30 +85,20 @@ func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[
 	_ = ctx
 	return nil, nil, 0, nil
 }
-func (f *fakeKernel) CloseConnection(ctx context.Context, connID string) error {
-	_, _ = ctx, connID
-	return nil
-}
 func (f *fakeKernel) CloseUserConnections(ctx context.Context, uuid string) error {
 	_, _ = ctx, uuid
 	return nil
 }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
-func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) { f.deviceLimitFunc = fn }
-func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string) { _ = users }
-func (f *fakeKernel) ClearGlobalDevices() {}
 
 func newTestService(k *fakeKernel) *Service {
-	sharedLimiter := limiter.New()
 	s := &Service{
 		kernel:          k,
-		limiter:         sharedLimiter,
-		speedTracker:    limiter.NewSpeedTracker(sharedLimiter),
+		speedTracker:    limiter.NewSpeedTracker(),
 		pullResults:     make(chan pullResult, 1),
 		resyncTriggerCh: make(chan struct{}, 1),
 	}
 	k.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
-	k.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 	return s
 }
 
@@ -236,32 +220,10 @@ func TestApplyUserDeltaAddRotatesUUIDOnSingleUserWithoutStoppingKernel(t *testin
 	}
 }
 
-func TestApplyRemoteOverridesKeepsKernelLogLevelWarning(t *testing.T) {
-	k := &fakeKernel{running: true}
-	s := newTestService(k)
-	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", LogLevel: "info"}}
-	s.localKernelLogLevel = "info"
-
-	changed, err := s.applyRemoteOverrides(context.Background(), &model.NodeSpec{
-		Protocol:       "vless",
-		KernelLogLevel: "debug",
-	})
-	if err != nil {
-		t.Fatalf("applyRemoteOverrides error: %v", err)
-	}
-	if changed {
-		t.Fatal("expected changed=false")
-	}
-	if s.cfg.Kernel.LogLevel != "warning" {
-		t.Fatalf("Kernel.LogLevel = %q, want warning", s.cfg.Kernel.LogLevel)
-	}
-}
-
 type fakeSource struct {
-	bootstrap       controlplane.Bootstrap
-	resetCount      int
-	supportsPolling bool
-	pollFn          func(context.Context) (controlplane.Snapshot, error)
+	bootstrap  controlplane.Bootstrap
+	resetCount int
+	pollFn     func(context.Context) (controlplane.Snapshot, error)
 }
 
 func (f *fakeSource) ResetETags() { f.resetCount++ }
@@ -279,24 +241,21 @@ func (f *fakeSource) Discover(context.Context, func() map[string]interface{}, ch
 	return nil, nil
 }
 func (f *fakeSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
-func (f *fakeSource) SupportsPolling() bool            { return f.supportsPolling }
 func (f *fakeSource) SupportsDiscovery() bool          { return false }
 
-func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
+func TestInitialSetupWhenZeroUsers(t *testing.T) {
 	k := &fakeKernel{}
 	s := newTestService(k)
 	s.cfg = &config.Config{
-		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
+		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warning"},
 	}
-	s.localKernelLogLevel = "warn"
 	s.source = &fakeSource{
 		bootstrap: controlplane.Bootstrap{
 			Config: &model.NodeSpec{
-				Protocol:       "vless",
-				ServerPort:     443,
-				TLS:            2,
-				TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "zero-users.example.com"},
-				KernelLogLevel: "info",
+				Protocol:    "vless",
+				ServerPort:  443,
+				TLS:         2,
+				TLSSettings: map[string]any{"private_key": "test-key", "server_name": "zero-users.example.com"},
 			},
 			Users: nil,
 		},
@@ -307,9 +266,6 @@ func TestInitialSetupAppliesRemoteOverridesWhenZeroUsers(t *testing.T) {
 	}
 	if k.startCalls != 0 {
 		t.Fatalf("expected kernel not to start with 0 users, got startCalls=%d", k.startCalls)
-	}
-	if s.cfg.Kernel.LogLevel != "warning" {
-		t.Fatalf("Kernel.LogLevel = %q, want warning", s.cfg.Kernel.LogLevel)
 	}
 
 	// When the first user arrives later, kernel starts cleanly.
@@ -327,29 +283,26 @@ func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnReloadFailure(t *testin
 	}
 	s := newTestService(k)
 	s.cfg = &config.Config{
-		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warn"},
+		Kernel: config.KernelConfig{Type: "xray", LogLevel: "warning"},
 	}
-	s.localKernelLogLevel = "warn"
 	src := &fakeSource{}
 	s.source = src
 
 	initialCfg := &model.NodeSpec{
-		Protocol:       "vless",
-		ServerPort:     443,
-		TLS:            2,
-		KernelLogLevel: "warn",
-		TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+		Protocol:    "vless",
+		ServerPort:  443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
 	}
 	s.lastConfig = initialCfg
 	s.lastConfigHash = computeConfigHash(initialCfg)
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
 
 	nextCfg := &model.NodeSpec{
-		Protocol:       "vless",
-		ServerPort:     8443,
-		TLS:            2,
-		KernelLogLevel: "debug",
-		TLSSettings:    map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
+		Protocol:    "vless",
+		ServerPort:  8443,
+		TLS:         2,
+		TLSSettings: map[string]any{"private_key": "test-key", "server_name": "ok.example.com"},
 	}
 	s.handleWSEvent(context.Background(), controlplane.Event{
 		Type:   controlplane.EventSyncConfig,
@@ -364,9 +317,6 @@ func TestHandleWSEventSyncConfigRollsBackAndResetsETagsOnReloadFailure(t *testin
 	}
 	if s.lastConfigHash != computeConfigHash(initialCfg) {
 		t.Fatal("expected lastConfigHash unchanged so next poll can retry")
-	}
-	if s.cfg.Kernel.LogLevel != "warning" {
-		t.Fatalf("expected Kernel.LogLevel fixed at warning, got %q", s.cfg.Kernel.LogLevel)
 	}
 	if src.resetCount == 0 {
 		t.Fatal("expected ResetETags to be called on failed WS reload")
@@ -534,7 +484,6 @@ func TestPullViaAPIAsyncForceQueuesWhenInFlightAndBypassesBackoff(t *testing.T) 
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	src := &fakeSource{
-		supportsPolling: true,
 		pollFn: func(ctx context.Context) (controlplane.Snapshot, error) {
 			started <- struct{}{}
 			<-release
@@ -666,150 +615,6 @@ func TestApplyPullResultIgnoresStaleRESTUsersAfterConcurrentWSUpdate(t *testing.
 			t.Fatalf("lastUsers = %+v, want reset-uuid (stale poll must not revert WS reset)", s.lastUsers)
 		}
 	})
-}
-
-func TestValidateNodeRuntimeRejectsNonRealityVLESSAndOtherProtocols(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	supported := []string{"vless", "shadowsocks"}
-
-	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      1,
-	}); err == nil {
-		t.Fatal("expected non-REALITY vless to be rejected")
-	}
-
-	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
-		Protocol: "vmess",
-	}); err == nil {
-		t.Fatal("expected unsupported vmess protocol to be rejected")
-	}
-
-	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
-		Protocol:  "shadowsocks",
-		Cipher:    "2022-blake3-aes-128-gcm",
-		ServerKey: "test-server-key",
-	}); err != nil {
-		t.Fatalf("expected shadowsocks 2022 with server_key to pass validation, got %v", err)
-	}
-
-	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
-		Protocol: "shadowsocks",
-		Cipher:   "2022-blake3-aes-128-gcm",
-	}); err == nil || !strings.Contains(err.Error(), "server_key") {
-		t.Fatalf("expected SS-2022 without server_key to be rejected, got %v", err)
-	}
-
-	if err := validateNodeRuntime(cfg, supported, &model.NodeSpec{
-		Protocol:  "shadowsocks",
-		Cipher:    "2022-blake3-chacha20-poly1305",
-		ServerKey: "test-server-key",
-	}); err == nil {
-		t.Fatal("expected 2022-blake3-chacha20-poly1305 multi-user to be rejected")
-	}
-}
-
-func TestValidateNodeRuntimeAllowsRealityWithDestHostnameAndRejectsBadTransport(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-
-	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		Network:  "tcp",
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"dest":        "www.example.com:443",
-		},
-	}); err != nil {
-		t.Fatalf("expected REALITY with dest hostname to pass, got %v", err)
-	}
-
-	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		Network:  "tcp",
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"dest":        ":443",
-		},
-	}); err == nil {
-		t.Fatal("expected REALITY with port-only dest and no server_name to be rejected")
-	}
-
-	if err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		Network:  "ws",
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"server_name": "www.example.com",
-		},
-	}); err == nil {
-		t.Fatal("expected REALITY with ws transport to be rejected")
-	}
-}
-
-func TestValidateNodeRuntimeAllowsXrayRealityWithRequiredFields(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-			"server_name": "example.com",
-		},
-	})
-	if err != nil {
-		t.Fatalf("expected xray reality validation to pass, got %v", err)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "reality tls requires tls_settings" {
-		t.Fatalf("unexpected error: %v", got)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"server_name": "example.com",
-		},
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "reality tls requires tls_settings.private_key" {
-		t.Fatalf("unexpected error: %v", got)
-	}
-}
-
-func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "xray"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
-		Protocol: "vless",
-		TLS:      2,
-		TLSSettings: map[string]any{
-			"private_key": "test-key",
-		},
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
-		t.Fatalf("unexpected error: %v", got)
-	}
 }
 
 func TestApplyPullResultIgnoresStaleRESTConfigAfterConcurrentWSUpdate(t *testing.T) {
@@ -952,7 +757,6 @@ func TestPullViaAPIAsyncAppliesUsersOnPartialPollConfigValidationError(t *testin
 
 	rotated := []model.UserSpec{{ID: 1, UUID: "uuid-reset"}}
 	s.source = &fakeSource{
-		supportsPolling: true,
 		pollFn: func(ctx context.Context) (controlplane.Snapshot, error) {
 			return controlplane.Snapshot{Users: rotated}, errors.New("poll config normalize: invalid tls")
 		},

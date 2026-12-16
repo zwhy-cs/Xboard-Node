@@ -10,10 +10,8 @@ import (
 type MailboxState struct {
 	Config         *model.NodeSpec
 	Users          []model.UserSpec
-	DeviceUsers    map[int][]string
 	HasConfig      bool
 	HasUsers       bool
-	HasDevices     bool
 	NeedsReconcile bool
 }
 
@@ -25,10 +23,8 @@ type NodeMailbox struct {
 	ready            bool
 	config           *model.NodeSpec
 	users            []model.UserSpec
-	deviceUsers      map[int][]string
 	dirtyConfig      bool
 	dirtyUsers       bool
-	dirtyDevices     bool
 	needsReconcile   bool
 	hasFullUserState bool
 	configVersion    uint64
@@ -136,12 +132,6 @@ func (m *NodeMailbox) Apply(event Event) {
 			m.usersVersion++
 			changed = true
 		}
-	case EventSyncDevices:
-		if event.DeviceUsers != nil {
-			m.deviceUsers = cloneDeviceUsers(event.DeviceUsers)
-			m.dirtyDevices = true
-			changed = true
-		}
 	case EventSyncUserDelta:
 		if len(event.DeltaUsers) > 0 {
 			m.usersVersion++
@@ -190,11 +180,6 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 		state.HasUsers = true
 		m.dirtyUsers = false
 	}
-	if m.dirtyDevices && m.deviceUsers != nil {
-		state.DeviceUsers = cloneDeviceUsers(m.deviceUsers)
-		state.HasDevices = true
-		m.dirtyDevices = false
-	}
 	m.needsReconcile = false
 	return state
 }
@@ -235,9 +220,6 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 			clone.CustomRoutes[i] = copied
 		}
 	}
-	if spec.CustomRouteRules != nil {
-		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
-	}
 	return &clone
 }
 
@@ -247,19 +229,6 @@ func cloneUsers(users []model.UserSpec) []model.UserSpec {
 	}
 	cloned := make([]model.UserSpec, len(users))
 	copy(cloned, users)
-	return cloned
-}
-
-func cloneDeviceUsers(devices map[int][]string) map[int][]string {
-	if devices == nil {
-		return nil
-	}
-	cloned := make(map[int][]string, len(devices))
-	for uid, ips := range devices {
-		dup := make([]string, len(ips))
-		copy(dup, ips)
-		cloned[uid] = dup
-	}
 	return cloned
 }
 

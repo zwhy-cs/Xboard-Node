@@ -17,6 +17,14 @@ func writeTemp(t *testing.T, content string) string {
 	return path
 }
 
+func loadSingle(path string) (*Config, error) {
+	root, err := LoadRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	return &root.Config, nil
+}
+
 func TestLoad_ValidConfig(t *testing.T) {
 	path := writeTemp(t, `
 panel:
@@ -30,7 +38,7 @@ kernel:
 log:
   level: debug
 `)
-	cfg, err := Load(path)
+	cfg, err := loadSingle(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -61,7 +69,7 @@ panel:
   token: "tok"
   node_id: 1
 `)
-	cfg, err := Load(path)
+	cfg, err := loadSingle(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -90,7 +98,7 @@ panel:
   token: "tok"
   node_id: 1
 `)
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for missing url")
 	}
@@ -102,7 +110,7 @@ panel:
   url: "https://example.com"
   node_id: 1
 `)
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for missing token")
 	}
@@ -115,7 +123,7 @@ panel:
   token: "tok"
   node_id: 0
 `)
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for node_id=0")
 	}
@@ -128,7 +136,7 @@ panel:
   token: "tok"
   node_id: -1
 `)
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for negative node_id")
 	}
@@ -143,7 +151,7 @@ panel:
 kernel:
   type: "invalid"
 `)
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for invalid kernel type")
 	}
@@ -160,7 +168,7 @@ panel:
 kernel:
   type: %q
 `, alias))
-			cfg, err := Load(path)
+			cfg, err := loadSingle(path)
 			if err != nil {
 				t.Fatalf("Load(%q): %v", alias, err)
 			}
@@ -182,7 +190,7 @@ panel:
 kernel:
   type: %q
 `, legacy))
-			if _, err := Load(path); err == nil {
+			if _, err := loadSingle(path); err == nil {
 				t.Fatalf("expected error for unsupported kernel.type %q", legacy)
 			}
 		})
@@ -225,7 +233,7 @@ panel:
 kernel:
   type: xray
 `)
-	cfg, err := Load(path)
+	cfg, err := loadSingle(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -246,7 +254,7 @@ cert:
   cert_file: "/custom/cert.pem"
   key_file: "/custom/key.pem"
 `)
-	cfg, err := Load(path)
+	cfg, err := loadSingle(path)
 	if err != nil {
 		t.Fatalf("expected legacy cert block to be harmlessly ignored, got: %v", err)
 	}
@@ -256,7 +264,7 @@ cert:
 }
 
 func TestLoad_FileNotFound(t *testing.T) {
-	_, err := Load("/nonexistent/path/config.yaml")
+	_, err := loadSingle("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Fatal("expected error for missing file")
 	}
@@ -264,7 +272,7 @@ func TestLoad_FileNotFound(t *testing.T) {
 
 func TestLoad_InvalidYAML(t *testing.T) {
 	path := writeTemp(t, "{{{{invalid yaml}}}")
-	_, err := Load(path)
+	_, err := loadSingle(path)
 	if err == nil {
 		t.Fatal("expected error for invalid YAML")
 	}
@@ -280,7 +288,7 @@ node:
   push_interval: 30
   pull_interval: 60
 `)
-	cfg, err := Load(path)
+	cfg, err := loadSingle(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -291,115 +299,6 @@ node:
 		t.Errorf("pull_interval: got %d", cfg.Node.PullInterval)
 	}
 }
-
-func TestLoad_StandaloneConfig(t *testing.T) {
-	path := writeTemp(t, `
-standalone:
-  enabled: true
-  node:
-    protocol: "vless"
-    server_port: 8443
-    network: "tcp"
-    tls: 2
-    tls_settings:
-      private_key: "test-private-key"
-      server_name: "www.example.com"
-  users:
-    - id: 1
-      uuid: "11111111-1111-1111-1111-111111111111"
-kernel:
-  type: xray
-cert:
-  cert_mode: none
-`)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.IsStandalone() {
-		t.Fatal("expected standalone mode to be enabled")
-	}
-	if cfg.Standalone.Node.Protocol != "vless" {
-		t.Errorf("standalone.node.protocol: got %q", cfg.Standalone.Node.Protocol)
-	}
-	if cfg.Standalone.Node.ServerPort != 8443 {
-		t.Errorf("standalone.node.server_port: got %d", cfg.Standalone.Node.ServerPort)
-	}
-	if len(cfg.Standalone.Users) != 1 {
-		t.Fatalf("standalone.users: got %d", len(cfg.Standalone.Users))
-	}
-	if cfg.Standalone.Users[0].UUID != "11111111-1111-1111-1111-111111111111" {
-		t.Errorf("standalone.users[0].uuid: got %q", cfg.Standalone.Users[0].UUID)
-	}
-}
-
-func TestLoad_StandaloneRequiresUsers(t *testing.T) {
-	path := writeTemp(t, `
-standalone:
-  enabled: true
-  node:
-    protocol: "shadowsocks"
-    server_port: 8388
-    cipher: "aes-128-gcm"
-kernel:
-  type: xray
-`)
-	_, err := Load(path)
-	if err == nil {
-		t.Fatal("expected error for standalone mode without users")
-	}
-}
-
-func TestLoad_StandaloneProtocolGuard(t *testing.T) {
-	validSS := writeTemp(t, `
-standalone:
-  enabled: true
-  node:
-    protocol: "shadowsocks"
-    server_port: 8388
-    cipher: "aes-128-gcm"
-  users:
-    - id: 1
-      uuid: "11111111-1111-1111-1111-111111111111"
-kernel:
-  type: xray
-`)
-	if _, err := Load(validSS); err != nil {
-		t.Fatalf("expected shadowsocks standalone config to load, got: %v", err)
-	}
-
-	cases := []struct {
-		name  string
-		proto string
-		tls   int
-	}{
-		{"vless without tls", "vless", 0},
-		{"vless standard tls", "vless", 1},
-		{"trojan unsupported", "trojan", 1},
-		{"vmess unsupported", "vmess", 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			path := writeTemp(t, fmt.Sprintf(`
-standalone:
-  enabled: true
-  node:
-    protocol: %q
-    server_port: 443
-    tls: %d
-  users:
-    - id: 1
-      uuid: "11111111-1111-1111-1111-111111111111"
-kernel:
-  type: xray
-`, tc.proto, tc.tls))
-			if _, err := Load(path); err == nil {
-				t.Fatalf("expected standalone config (%s, tls=%d) to be rejected", tc.proto, tc.tls)
-			}
-		})
-	}
-}
-
 
 func TestLoadRoot_LegacyConfigNormalizesToSingleInstance(t *testing.T) {
 	path := writeTemp(t, `

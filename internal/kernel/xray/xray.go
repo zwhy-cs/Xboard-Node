@@ -82,21 +82,8 @@ func New(cfg config.KernelConfig) *Xray {
 
 func (x *Xray) Name() string { return "xray" }
 
-func (x *Xray) Capabilities() kernel.Capabilities {
-	return kernel.Capabilities{
-		PerUserSpeedLimit:    true,
-		DeviceLimit:          true,
-		BuiltInTrafficStats:  true,
-		AliveIPTracking:      true,
-		ForceCloseConnection: false,
-		ForceCloseUser:       true,
-	}
-}
-
 func (x *Xray) Protocols() []string {
-	return []string{
-		"vless", "shadowsocks",
-	}
+	return []string{"vless", "shadowsocks"}
 }
 
 // ─── Lifecycle ──────────────────────────────────────────────────────────────
@@ -114,10 +101,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	// ── Phase 1: Build and validate config (no shared state) ────────────
 	x.ensureGeoData(nodeConfig)
 
-	effectiveCfg := x.cfg
-	effectiveCfg.LogLevel = fixedXrayLogLevel
-
-	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
+	data, err := marshalConfig(nodeConfig, users)
 	if err != nil {
 		return err
 	}
@@ -229,9 +213,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 }
 
 func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
-	effectiveCfg := x.cfg
-	effectiveCfg.LogLevel = fixedXrayLogLevel
-	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
+	data, err := marshalConfig(nodeConfig, users)
 	if err != nil {
 		return err
 	}
@@ -341,12 +323,6 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	return traffic, aliveIPs, connCount, nil
 }
 
-func (x *Xray) CloseConnection(_ context.Context, _ string) error {
-	// No-op: xray doesn't support force-closing individual connections.
-	// User removal goes through RemoveUsers which removes the inbound user.
-	return nil
-}
-
 func (x *Xray) CloseUserConnections(_ context.Context, targetUUID string) error {
 	x.mu.Lock()
 	ld := x.limitDispatcher
@@ -386,16 +362,6 @@ func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 		ld.SetSpeedLimitFunc(fn)
 	}
 }
-
-// SetDeviceLimitFunc is a no-op for xray — device limits are already
-// gate-kept by LimitDispatcher.checkDeviceLimit at Dispatch time.
-func (x *Xray) SetDeviceLimitFunc(_ func(string) (int, bool)) {}
-
-// UpdateGlobalDevices is a no-op for xray — xray handles device limits locally.
-func (x *Xray) UpdateGlobalDevices(_ map[int][]string) {}
-
-// ClearGlobalDevices is a no-op for xray.
-func (x *Xray) ClearGlobalDevices() {}
 
 // ─── User management (non-disruptive where possible) ────────────────────────
 
@@ -877,8 +843,8 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if nc == nil {
 		return
 	}
-	needIP := kernel.NeedsGeoIP(nc.Routes) || kernel.NeedsGeoIPRules(nc.CustomRouteRules)
-	needSite := kernel.NeedsGeoSite(nc.Routes) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules)
+	needIP := kernel.NeedsGeoIP(nc.Routes)
+	needSite := kernel.NeedsGeoSite(nc.Routes)
 	if !needIP && !needSite {
 		return
 	}
@@ -901,8 +867,8 @@ func loadJSONConfigWithAssetDir(data []byte, assetDir string) (*xrayCore.Config,
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
-func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) ([]byte, error) {
-	cfgMap, err := buildConfigValidated(cfg, nc, users)
+func marshalConfig(nc *model.NodeSpec, users []model.UserSpec) ([]byte, error) {
+	cfgMap, err := buildConfigValidated(nc, users)
 	if err != nil {
 		return nil, err
 	}

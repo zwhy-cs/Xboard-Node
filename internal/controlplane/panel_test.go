@@ -16,12 +16,12 @@ func TestPanelControlPlaneInitialRejectsInvalidCustomOutbounds(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"custom_outbounds":[{"tag":"proxy","protocol":"socks","proxy_tag":"missing","settings":{"server":"2.2.2.2","server_port":1080}}]}`)
 	defer server.Close()
 
-	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "xray"})
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{})
 	_, err := cp.Initial(context.Background(), nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !strings.Contains(err.Error(), `initial config normalize: validate custom outbounds: custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
+	if !strings.Contains(err.Error(), `custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -30,12 +30,12 @@ func TestPanelControlPlanePollRejectsInvalidCustomOutbounds(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"custom_outbounds":[{"tag":"proxy","protocol":"socks","proxy_tag":"missing","settings":{"server":"2.2.2.2","server_port":1080}}]}`)
 	defer server.Close()
 
-	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "xray"})
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{})
 	_, err := cp.Poll(context.Background())
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !strings.Contains(err.Error(), `poll config normalize: validate custom outbounds: custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
+	if !strings.Contains(err.Error(), `custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -50,11 +50,11 @@ func TestTranslateWSEventRejectsInvalidCustomOutbounds(t *testing.T) {
 				{Tag: "proxy", Protocol: "socks", ProxyTag: "missing", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
 			},
 		},
-	}, config.KernelConfig{Type: "xray"})
+	})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
+	if !strings.Contains(err.Error(), `custom_outbounds[0].proxy_tag references unknown outbound "missing"`) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -76,30 +76,11 @@ func newPanelTestServer(configBody string) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
-	_, err := TranslateWSEvent(panelapi.WSEvent{
-		Type: panelapi.WSEventSyncConfig,
-		Config: &panelapi.NodeConfig{
-			Protocol:   "shadowsocks",
-			ServerPort: 8388,
-			CustomOutbounds: []panelapi.OutboundConfig{
-				{Tag: "hy2", Protocol: "hysteria2", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443}},
-			},
-		},
-	}, config.KernelConfig{Type: "xray"})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].protocol "hysteria2" is not supported by kernel "xray"`) {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestPanelControlPlanePollReturnsBaseConfigIntervals(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"cipher":"aes-128-gcm","base_config":{"push_interval":30,"pull_interval":15}}`)
 	defer server.Close()
 
-	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "xray"})
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{})
 	snap, err := cp.Poll(context.Background())
 	if err != nil {
 		t.Fatalf("Poll() error = %v", err)
@@ -117,10 +98,9 @@ func TestPollPartialFailureResetsConfigETag_NodeAndMachine(t *testing.T) {
 		nodeCP := NewPanelControlPlane(
 			config.PanelConfig{URL: serverURL, Token: "token", NodeID: 1},
 			config.WSConfig{},
-			config.KernelConfig{Type: "xray"},
 		)
 		machineClient := panelapi.NewClient(config.PanelConfig{URL: serverURL, Token: "mtok", MachineID: 1}).ForNode(1)
-		machineCP := NewMachinePanelControlPlane(machineClient, config.KernelConfig{Type: "xray"}, nil, nil)
+		machineCP := NewMachinePanelControlPlane(machineClient, nil, nil)
 		return []struct {
 			name string
 			poll func(context.Context) (Snapshot, error)
@@ -345,10 +325,9 @@ func TestInitialConfigValidationFailureResetsBothETags_NodeAndMachine(t *testing
 	nodeCP := NewPanelControlPlane(
 		config.PanelConfig{URL: srv.URL, Token: "token", NodeID: 1},
 		config.WSConfig{},
-		config.KernelConfig{Type: "xray"},
 	)
 	machineClient := panelapi.NewClient(config.PanelConfig{URL: srv.URL, Token: "mtok", MachineID: 1}).ForNode(1)
-	machineCP := NewMachinePanelControlPlane(machineClient, config.KernelConfig{Type: "xray"}, nil, nil)
+	machineCP := NewMachinePanelControlPlane(machineClient, nil, nil)
 
 	cases := []struct {
 		name    string

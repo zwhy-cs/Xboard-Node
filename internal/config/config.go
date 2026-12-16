@@ -20,35 +20,30 @@ import (
 )
 
 type Config struct {
-	InstanceID string `yaml:"-"`
-	Panel   PanelConfig   `yaml:"panel"`
-	Node    NodeConfig    `yaml:"node"`
-	Kernel  KernelConfig  `yaml:"kernel"`
-	Log     LogConfig     `yaml:"log"`
-	Runtime RuntimeConfig `yaml:"runtime"`
-	WS      WSConfig      `yaml:"ws"`
-	// Standalone enables a local-only node that never contacts the panel.
-	Standalone *StandaloneConfig `yaml:"standalone,omitempty"`
+	InstanceID string        `yaml:"id,omitempty"`
+	Panel      PanelConfig   `yaml:"panel,omitempty"`
+	Node       NodeConfig    `yaml:"node,omitempty"`
+	Kernel     KernelConfig  `yaml:"kernel,omitempty"`
+	Log        LogConfig     `yaml:"log,omitempty"`
+	Runtime    RuntimeConfig `yaml:"runtime,omitempty"`
+	WS         WSConfig      `yaml:"ws,omitempty"`
 	// HealthPort enables a lightweight HTTP health-check endpoint on the
 	// given port (e.g. 65530). 0 = disabled (default).
-	HealthPort int `yaml:"health_port"`
+	HealthPort int `yaml:"health_port,omitempty"`
 	// Nodes enables multi-node mode. When set, Panel.NodeID is ignored and
-	// one service instance is started per entry. All entries share the same
-	// panel URL/token, kernel type, log settings and runtime tuning.
+	// one service instance is started per entry.
 	Nodes []NodeEntry `yaml:"nodes,omitempty"`
 
 	// Machine enables machine mode: a single process manages all nodes
-	// bound to this machine on the panel. Nodes are discovered dynamically
-	// via GET /api/v2/server/machine/nodes. When set, Panel.NodeID, Nodes
-	// and Panel.Token are ignored; the machine token is used instead.
+	// bound to this machine on the panel.
 	Machine *MachineConfig `yaml:"machine,omitempty"`
 }
 
 // MachineConfig identifies this process as a panel-managed machine that
 // dynamically discovers and runs all nodes bound to it.
 type MachineConfig struct {
-	MachineID int    `yaml:"machine_id"`
-	Token     string `yaml:"token"`
+	MachineID int    `yaml:"machine_id,omitempty"`
+	Token     string `yaml:"token,omitempty"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
 }
 
@@ -63,10 +58,9 @@ type NodeEntry struct {
 // KernelOverride holds the subset of KernelConfig that is useful to override
 // per-node. Only non-zero fields replace the global value.
 type KernelOverride struct {
-	ConfigDir    string `yaml:"config_dir,omitempty"`
-	GeoDataDir   string `yaml:"geo_data_dir,omitempty"`
-	LogLevel     string `yaml:"log_level,omitempty"`
-	CustomConfig string `yaml:"custom_config,omitempty"`
+	ConfigDir  string `yaml:"config_dir,omitempty"`
+	GeoDataDir string `yaml:"geo_data_dir,omitempty"`
+	LogLevel   string `yaml:"log_level,omitempty"`
 }
 
 // RuntimeConfig tunes Go runtime memory behaviour.
@@ -79,69 +73,45 @@ type KernelOverride struct {
 //	  gomemlimit: "30MiB"   # soft RSS cap; GC becomes more aggressive above this
 //	  gogc: 50              # halve GC target → lower peak RSS, slightly more CPU
 type RuntimeConfig struct {
-	// GoMemLimit is a human-readable soft memory limit passed to runtime/debug.SetMemoryLimit.
-	// Valid suffixes: B, KiB, MiB, GiB, TiB.  Empty = no limit (default).
-	// Recommended starting point: set to ~80% of the machine's available RAM.
-	GoMemLimit string `yaml:"gomemlimit"`
-
-	// GoGCPercent overrides GOGC (default 100).
-	// Lower values (e.g. 50) trigger GC more often → lower memory, slightly higher CPU.
-	// 0 means "use the default (100)".
-	GoGCPercent int `yaml:"gogc"`
+	GoMemLimit  string `yaml:"gomemlimit,omitempty"`
+	GoGCPercent int    `yaml:"gogc,omitempty"`
 }
 
 type PanelConfig struct {
-	URL       string `yaml:"url"`
-	Token     string `yaml:"token"`
+	URL       string `yaml:"url,omitempty"`
+	Token     string `yaml:"token,omitempty"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
-	NodeID    int    `yaml:"node_id"`
-	NodeType  string `yaml:"node_type"`
+	NodeID    int    `yaml:"node_id,omitempty"`
+	NodeType  string `yaml:"node_type,omitempty"`
 	MachineID int    `yaml:"-"`
 }
 
 type NodeConfig struct {
-	PushInterval         int `yaml:"push_interval"`
-	PullInterval         int `yaml:"pull_interval"`
-	TrackInterval        int `yaml:"track_interval"`         // sec, default 10
-	DeviceReportInterval int `yaml:"device_report_interval"` // sec, default 30
+	PushInterval         int `yaml:"push_interval,omitempty"`
+	PullInterval         int `yaml:"pull_interval,omitempty"`
+	TrackInterval        int `yaml:"track_interval,omitempty"`         // sec, default 10
+	DeviceReportInterval int `yaml:"device_report_interval,omitempty"` // sec, default 30
 }
 
 // WSConfig holds WebSocket client tuning options.
 type WSConfig struct {
-	StatusInterval    int `yaml:"status_interval"`    // node.status interval (sec), default 10
-	HandshakeTimeout  int `yaml:"handshake_timeout"`  // WS handshake timeout (sec), default 15
-	BackoffInitial    int `yaml:"backoff_initial"`    // initial reconnect delay (sec), default 1
-	BackoffMax        int `yaml:"backoff_max"`        // max reconnect delay (sec), default 60
-	DiscoveryInterval int `yaml:"discovery_interval"` // WS discovery interval (sec), default 300
+	StatusInterval    int `yaml:"status_interval,omitempty"`    // node.status interval (sec), default 10
+	HandshakeTimeout  int `yaml:"handshake_timeout,omitempty"`  // WS handshake timeout (sec), default 15
+	BackoffInitial    int `yaml:"backoff_initial,omitempty"`    // initial reconnect delay (sec), default 1
+	BackoffMax        int `yaml:"backoff_max,omitempty"`        // max reconnect delay (sec), default 60
+	DiscoveryInterval int `yaml:"discovery_interval,omitempty"` // WS discovery interval (sec), default 300
 }
 
 type KernelConfig struct {
-	Type      string `yaml:"type"` // "xray"
-	ConfigDir string `yaml:"config_dir"`
-	LogLevel  string `yaml:"log_level"`
-
-	// GeoDataDir is the directory that contains GeoIP/GeoSite database files
-	// (geoip.dat and geosite.dat). Defaults to config_dir when empty.
-	GeoDataDir string `yaml:"geo_data_dir"`
-
-	// CustomOutbound adds outbound entries to the generated kernel config.
-	// Each item is a raw xray-native outbound object.
-	CustomOutbound []map[string]any `yaml:"custom_outbound"`
-
-	// CustomRoute adds route rules to the generated kernel config.
-	// Each item is a raw xray-native route rule object.
-	CustomRoute []map[string]any `yaml:"custom_route"`
-
-	// CustomConfig is the path to an xray-native config file (JSON or YAML)
-	// that is deep-merged into the auto-generated config. This enables full
-	// customization of dns, outbounds, routing, policy, etc.
-	// Compatible with V2bX OriginalPath format.
-	CustomConfig string `yaml:"custom_config"`
+	Type       string `yaml:"type,omitempty"` // "xray"
+	ConfigDir  string `yaml:"config_dir,omitempty"`
+	LogLevel   string `yaml:"log_level,omitempty"`
+	GeoDataDir string `yaml:"geo_data_dir,omitempty"`
 }
 
 type LogConfig struct {
-	Level  string `yaml:"level"`
-	Output string `yaml:"output"`
+	Level  string `yaml:"level,omitempty"`
+	Output string `yaml:"output,omitempty"`
 }
 
 type RootConfig struct {
@@ -312,34 +282,6 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 	return out, nil
 }
 
-// Load reads configuration from a YAML file, then applies environment variable
-// overrides. If the config file does not exist, a config is built entirely from
-// environment variables.
-func Load(path string) (*Config, error) {
-	cfg := &Config{}
-
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("parse config: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read config file: %w", err)
-	}
-
-	baseDir := configBaseDir(path)
-
-	cfg.applyEnvOverrides()
-	cfg.resolveEnvRefs()
-	cfg.setDefaultsFrom(baseDir)
-
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("invalid config: %w", err)
-	}
-
-	return cfg, nil
-}
-
 // envFirst returns the first non-empty value among the given env var names.
 func envFirst(names ...string) string {
 	for _, n := range names {
@@ -455,15 +397,6 @@ func (c *Config) inheritFrom(parent *Config) {
 	if c.Kernel.GeoDataDir == "" {
 		c.Kernel.GeoDataDir = parent.Kernel.GeoDataDir
 	}
-	if c.Kernel.CustomConfig == "" {
-		c.Kernel.CustomConfig = parent.Kernel.CustomConfig
-	}
-	if len(c.Kernel.CustomOutbound) == 0 {
-		c.Kernel.CustomOutbound = parent.Kernel.CustomOutbound
-	}
-	if len(c.Kernel.CustomRoute) == 0 {
-		c.Kernel.CustomRoute = parent.Kernel.CustomRoute
-	}
 }
 
 func (c *Config) setDefaultsFrom(baseDir string) {
@@ -519,11 +452,7 @@ func (c *Config) AutoInstanceID() (string, error) {
 	mode := "node"
 	target := "0"
 	baseURL := strings.TrimSpace(c.Panel.URL)
-	if c.IsStandalone() {
-		mode = "standalone"
-		target = "local"
-		baseURL = "standalone"
-	} else if c.IsMachineMode() {
+	if c.IsMachineMode() {
 		mode = "machine"
 		target = strconv.Itoa(c.Machine.MachineID)
 	} else if len(c.Nodes) > 0 {
@@ -548,9 +477,6 @@ func (c *Config) AutoInstanceID() (string, error) {
 }
 
 func normalizeBaseURL(raw string) (string, string, error) {
-	if raw == "standalone" {
-		return raw, raw, nil
-	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return "", "", fmt.Errorf("invalid panel.url %q: %w", raw, err)
@@ -596,11 +522,7 @@ func normalizeBaseURL(raw string) (string, string, error) {
 }
 
 func (c *Config) validate() error {
-	if c.IsStandalone() {
-		if err := c.validateStandalone(); err != nil {
-			return err
-		}
-	} else if c.IsMachineMode() {
+	if c.IsMachineMode() {
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
 		}
@@ -672,9 +594,6 @@ func (c *Config) ExpandNodes() []*Config {
 			}
 			if entry.Kernel.LogLevel != "" {
 				nodeCfg.Kernel.LogLevel = entry.Kernel.LogLevel
-			}
-			if entry.Kernel.CustomConfig != "" {
-				nodeCfg.Kernel.CustomConfig = entry.Kernel.CustomConfig
 			}
 		} else {
 			// Auto-derive a unique config_dir per node to avoid conflicts.
@@ -793,14 +712,8 @@ func ValidateStartupLayout(instances []*Config) error {
 			}
 			configDirs[dir] = owner
 		}
-		// Machine mode discovers nodes dynamically — skip static binding check,
-		// but still validate custom_config if set at the instance level.
+		// Machine mode discovers nodes dynamically — skip static binding check.
 		if instance.IsMachineMode() {
-			if path := strings.TrimSpace(instance.Kernel.CustomConfig); path != "" {
-				if _, err := os.Stat(path); err != nil {
-					return fmt.Errorf("kernel.custom_config %q for %s: %w", path, owner, err)
-				}
-			}
 			continue
 		}
 		for _, node := range instance.ExpandNodes() {
@@ -809,11 +722,6 @@ func ValidateStartupLayout(instances []*Config) error {
 				return fmt.Errorf("node binding %s is declared by both %s and %s", binding, other, owner)
 			}
 			nodeBindings[binding] = owner
-			if path := strings.TrimSpace(node.Kernel.CustomConfig); path != "" {
-				if _, err := os.Stat(path); err != nil {
-					return fmt.Errorf("kernel.custom_config %q for %s: %w", path, owner, err)
-				}
-			}
 		}
 	}
 	return nil

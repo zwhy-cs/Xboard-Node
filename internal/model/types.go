@@ -7,12 +7,8 @@ type NodeSpec struct {
 	Network         string
 	NetworkSettings map[string]any
 	Routes          []RouteRule
-
-	KernelType       string
-	KernelLogLevel   string
-	CustomOutbounds  []OutboundConfig
-	CustomRoutes     []map[string]any
-	CustomRouteRules []CustomRouteRule
+	CustomOutbounds []OutboundConfig
+	CustomRoutes    []map[string]any
 
 	Cipher    string
 	Plugin    string
