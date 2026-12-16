@@ -612,7 +612,7 @@ resolve_latest_release_tag() {
         RELEASE_VERSION="dev"
         return 0
     fi
-    tag=$(printf '%s\n' "$eff_url" | sed -nE 's|.*/releases/(tag|download)/([^/?#]+).*|\2|p' | head -n1)
+    tag=$(printf '%s\n' "$eff_url" | sed -nE 's~.*/releases/(tag|download)/([^/?#]+).*~\2~p' | head -n1)
     if [ -n "$tag" ] && [ "$tag" != "latest" ]; then
         RELEASE_VERSION="$tag"
         return 0
@@ -626,7 +626,7 @@ resolve_latest_release_tag() {
         RELEASE_VERSION="dev"
         return 0
     fi
-    tag=$(printf '%s\n' "$eff_url" | sed -nE 's|.*/releases/(tag|download)/([^/?#]+).*|\2|p' | head -n1)
+    tag=$(printf '%s\n' "$eff_url" | sed -nE 's~.*/releases/(tag|download)/([^/?#]+).*~\2~p' | head -n1)
     if [ -n "$tag" ] && [ "$tag" != "latest" ]; then
         RELEASE_VERSION="$tag"
     fi
