@@ -8,7 +8,7 @@ import (
 
 func TestNodeMailboxLatestStateAndNotifyCollapse(t *testing.T) {
 	mb := NewNodeMailbox()
-	cfg1 := &model.NodeSpec{Protocol: "vmess", ServerPort: 10010}
+	cfg1 := &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 10010}
 	cfg2 := &model.NodeSpec{Protocol: "vless", ServerPort: 10020}
 
 	mb.Apply(Event{Type: EventSyncConfig, Config: cfg1})
@@ -207,5 +207,64 @@ func TestNodeMailboxSyncUsersBaselinePreventsStaleUUIDResurrection(t *testing.T)
 	}
 	if byID[3] != "uuid-3" {
 		t.Fatalf("user 3 UUID = %q, want uuid-3", byID[3])
+	}
+}
+
+func TestNodeMailboxSyncUsersBaselineIfUnchangedProtectsConcurrentWSDelta(t *testing.T) {
+	mb := NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{
+		{ID: 1, UUID: "old-uuid-1"},
+	}, nil)
+	mb.MarkReady()
+	select {
+	case <-mb.NotifyCh():
+	default:
+	}
+
+	// Capture version before an async REST poll starts.
+	verBeforePoll := mb.UsersVersion()
+
+	// While REST poll is in-flight, WS delivers a subscription reset for user 1.
+	mb.Apply(Event{
+		Type:        EventSyncUserDelta,
+		DeltaAction: "add",
+		DeltaUsers:  []model.UserSpec{{ID: 1, UUID: "reset-uuid-1"}},
+	})
+	if mb.UsersVersion() == verBeforePoll {
+		t.Fatal("expected UsersVersion to increment on WS user delta")
+	}
+
+	// Stale REST poll finishes with old-uuid-1 and attempts to sync baseline.
+	if ok := mb.SyncUsersBaselineIfUnchanged([]model.UserSpec{{ID: 1, UUID: "old-uuid-1"}}, verBeforePoll); ok {
+		t.Fatal("SyncUsersBaselineIfUnchanged must reject stale REST snapshot when WS updated users")
+	}
+
+	// Draining mailbox must still yield the newer WS reset-uuid-1!
+	state := mb.DrainIfReady()
+	if !state.HasUsers || len(state.Users) != 1 || state.Users[0].UUID != "reset-uuid-1" {
+		t.Fatalf("expected mailbox to preserve WS reset-uuid-1, got %+v", state)
+	}
+}
+
+func TestNodeMailboxConfigVersionIncrementsOnSyncConfig(t *testing.T) {
+	mb := NewNodeMailbox()
+	if got := mb.ConfigVersion(); got != 0 {
+		t.Fatalf("initial ConfigVersion = %d, want 0", got)
+	}
+
+	mb.SeedBaseline(nil, &model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388})
+	mb.Apply(Event{Type: EventSyncUsers, Users: []model.UserSpec{{ID: 1, UUID: "u1"}}})
+	if got := mb.ConfigVersion(); got != 0 {
+		t.Fatalf("ConfigVersion after baseline/users = %d, want 0", got)
+	}
+
+	mb.Apply(Event{Type: EventSyncConfig, Config: &model.NodeSpec{Protocol: "vless", ServerPort: 443, TLS: 2}})
+	if got := mb.ConfigVersion(); got != 1 {
+		t.Fatalf("ConfigVersion after first EventSyncConfig = %d, want 1", got)
+	}
+
+	mb.Apply(Event{Type: EventSyncConfig, Config: &model.NodeSpec{Protocol: "vless", ServerPort: 8443, TLS: 2}})
+	if got := mb.ConfigVersion(); got != 2 {
+		t.Fatalf("ConfigVersion after second EventSyncConfig = %d, want 2", got)
 	}
 }

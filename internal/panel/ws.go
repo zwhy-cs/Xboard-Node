@@ -476,6 +476,15 @@ func (w *WSClient) enqueueWrite(msg wsMessage) bool {
 	}
 }
 
+// SendPong sends an unsolicited pong heartbeat to refresh server-side
+// node_ws_alive cache (e.g. immediately after new nodes join a machine).
+func (w *WSClient) SendPong() bool {
+	if !w.connected.Load() {
+		return false
+	}
+	return w.enqueueWrite(wsMessage{Event: "pong"})
+}
+
 // SendDeviceReport sends local device snapshot to panel via WS.
 func (w *WSClient) SendDeviceReport(devices map[int][]string) {
 	w.SendDeviceReportForNode(0, devices)

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"golang.org/x/term"
@@ -23,7 +24,6 @@ type Config struct {
 	Panel   PanelConfig   `yaml:"panel"`
 	Node    NodeConfig    `yaml:"node"`
 	Kernel  KernelConfig  `yaml:"kernel"`
-	Cert    CertConfig    `yaml:"cert"`
 	Log     LogConfig     `yaml:"log"`
 	Runtime RuntimeConfig `yaml:"runtime"`
 	WS      WSConfig      `yaml:"ws"`
@@ -58,8 +58,6 @@ type NodeEntry struct {
 	NodeType string `yaml:"node_type,omitempty"`
 	// Kernel allows per-node overrides (e.g. config_dir). nil = inherit global.
 	Kernel *KernelOverride `yaml:"kernel,omitempty"`
-	// Cert allows per-node certificate overrides. nil = inherit global.
-	Cert *CertConfig `yaml:"cert,omitempty"`
 }
 
 // KernelOverride holds the subset of KernelConfig that is useful to override
@@ -141,40 +139,6 @@ type KernelConfig struct {
 	CustomConfig string `yaml:"custom_config"`
 }
 
-type CertConfig struct {
-	AutoTLS  bool   `yaml:"auto_tls"`
-	Domain   string `yaml:"domain"`
-	Email    string `yaml:"email"`
-	CertFile string `yaml:"cert_file"`
-	KeyFile  string `yaml:"key_file"`
-	CertDir  string `yaml:"cert_dir"`
-	HTTPPort int    `yaml:"http_port"` // port for HTTP-01 challenge (default: 80)
-
-	// CertMode selects the TLS certificate strategy:
-	//   ""       - auto-detect: if CertFile is set → file; if AutoTLS → http; else none
-	//   "http"   - ACME HTTP-01 challenge (requires port 80)
-	//   "dns"    - ACME DNS-01 challenge (requires DNSProvider + DNSEnv)
-	//   "self"   - generate a self-signed certificate (valid 10 years)
-	//   "file"   - use manually provided CertFile/KeyFile paths
-	//   "content"- cert/key PEM provided directly in CertContent/KeyContent
-	//   "none"   - no TLS
-	CertMode string `yaml:"cert_mode"`
-
-	// DNSProvider specifies the DNS provider for DNS-01 challenge.
-	// Supported: "cloudflare", "alidns"
-	DNSProvider string `yaml:"dns_provider"`
-
-	// DNSEnv passes credentials to the DNS provider as key=value pairs.
-	// Example for cloudflare: {"CF_API_TOKEN": "xxxx"}
-	DNSEnv map[string]string `yaml:"dns_env"`
-
-	// CertContent / KeyContent hold PEM-encoded certificate and private key.
-	// Used when CertMode == "content" (e.g. panel pushes a cert directly).
-	// The values are written to CertDir and then referenced as files by the kernel.
-	CertContent string `yaml:"cert_content,omitempty"`
-	KeyContent  string `yaml:"key_content,omitempty"`
-}
-
 type LogConfig struct {
 	Level  string `yaml:"level"`
 	Output string `yaml:"output"`
@@ -214,7 +178,7 @@ func LoadRoot(path string) (*RootConfig, error) {
 	}
 
 	// Derive default base directory from the config file's location so that
-	// data (certs, geoip/geosite, …) lives next to the config file when
+	// data (geoip/geosite, …) lives next to the config file when
 	// config_dir is not explicitly set. This makes non-root / dev deployments
 	// work without any extra configuration.
 	baseDir := configBaseDir(path)
@@ -296,7 +260,7 @@ func (rc *RootConfig) assignInstanceIDs() error {
 
 // configBaseDir resolves the canonical base directory from the config file path.
 // This directory is used as the default for config_dir when not explicitly set,
-// so that data (certs, geoip/geosite, …) lives next to the config file.
+// so that data (geoip/geosite, …) lives next to the config file.
 func configBaseDir(configPath string) string {
 	abs, err := filepath.Abs(configPath)
 	if err != nil {
@@ -350,7 +314,7 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 
 // Load reads configuration from a YAML file, then applies environment variable
 // overrides. If the config file does not exist, a config is built entirely from
-// environment variables (useful for Docker deployment with -e flags).
+// environment variables.
 func Load(path string) (*Config, error) {
 	cfg := &Config{}
 
@@ -404,16 +368,6 @@ func (c *Config) applyEnvOverrides() {
 	if v := envFirst("kernel", "KERNEL_TYPE"); v != "" {
 		c.Kernel.Type = v
 	}
-	if v := envFirst("certFile", "CERT_FILE"); v != "" {
-		c.Cert.CertFile = v
-	}
-	if v := envFirst("keyFile", "KEY_FILE"); v != "" {
-		c.Cert.KeyFile = v
-	}
-	if v := envFirst("domain", "DOMAIN"); v != "" {
-		c.Cert.Domain = v
-		c.Cert.AutoTLS = true
-	}
 	if v := envFirst("logLevel", "LOG_LEVEL"); v != "" {
 		c.Log.Level = v
 	}
@@ -445,7 +399,7 @@ func (c *Config) resolveEnvRefs() {
 // inheritFrom copies non-zero fields from the parent config into c when c's
 // corresponding field is zero-valued. This lets top-level settings serve as
 // defaults for each instance in multi-instance configs.
-// Fields that must be unique per instance (config_dir, cert_dir, instance_id)
+// Fields that must be unique per instance (config_dir, instance_id)
 // are intentionally excluded.
 func (c *Config) inheritFrom(parent *Config) {
 	// Log
@@ -510,52 +464,11 @@ func (c *Config) inheritFrom(parent *Config) {
 	if len(c.Kernel.CustomRoute) == 0 {
 		c.Kernel.CustomRoute = parent.Kernel.CustomRoute
 	}
-	// Cert (NOT cert_dir — derived from config_dir later)
-	if c.Cert.CertMode == "" {
-		c.Cert.CertMode = parent.Cert.CertMode
-	}
-	if c.Cert.Domain == "" {
-		c.Cert.Domain = parent.Cert.Domain
-	}
-	if c.Cert.Email == "" {
-		c.Cert.Email = parent.Cert.Email
-	}
-	if c.Cert.CertFile == "" {
-		c.Cert.CertFile = parent.Cert.CertFile
-	}
-	if c.Cert.KeyFile == "" {
-		c.Cert.KeyFile = parent.Cert.KeyFile
-	}
-	if c.Cert.DNSProvider == "" {
-		c.Cert.DNSProvider = parent.Cert.DNSProvider
-	}
-	if len(c.Cert.DNSEnv) == 0 {
-		c.Cert.DNSEnv = parent.Cert.DNSEnv
-	}
-	if c.Cert.HTTPPort == 0 {
-		c.Cert.HTTPPort = parent.Cert.HTTPPort
-	}
-	if c.Cert.CertContent == "" {
-		c.Cert.CertContent = parent.Cert.CertContent
-	}
-	if c.Cert.KeyContent == "" {
-		c.Cert.KeyContent = parent.Cert.KeyContent
-	}
-	// Only inherit AutoTLS when the child has no explicit cert configuration.
-	// A child with cert_mode, cert_file, or cert_content explicitly chooses
-	// its own cert strategy — inheriting auto_tls would override that choice.
-	childHasCertConfig := c.Cert.CertMode != "" || c.Cert.CertFile != "" || c.Cert.CertContent != ""
-	if !childHasCertConfig && !c.Cert.AutoTLS && parent.Cert.AutoTLS {
-		c.Cert.AutoTLS = parent.Cert.AutoTLS
-	}
 }
 
 func (c *Config) setDefaultsFrom(baseDir string) {
 	switch strings.ToLower(strings.TrimSpace(c.Kernel.Type)) {
 	case "", "xray", "xray-core":
-		c.Kernel.Type = "xray"
-	case "auto", "singbox", "sing-box":
-		nlog.Core().Warn("config: migrating legacy kernel.type to xray", "old", c.Kernel.Type)
 		c.Kernel.Type = "xray"
 	}
 	if c.Kernel.ConfigDir == "" {
@@ -565,19 +478,13 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 		c.Kernel.GeoDataDir = c.Kernel.ConfigDir
 	}
 	if c.Kernel.LogLevel == "" {
-		c.Kernel.LogLevel = "warn"
+		c.Kernel.LogLevel = "info"
 	}
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
 	if c.Log.Output == "" {
 		c.Log.Output = "stdout"
-	}
-	if c.Cert.CertDir == "" {
-		c.Cert.CertDir = filepath.Join(c.Kernel.ConfigDir, "certs")
-	}
-	if c.Cert.HTTPPort == 0 {
-		c.Cert.HTTPPort = 80
 	}
 	// WS defaults
 	if c.WS.StatusInterval == 0 {
@@ -725,9 +632,6 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("kernel.type must be 'xray', got '%s'", c.Kernel.Type)
 	}
-	if c.Cert.AutoTLS && c.Cert.Domain == "" {
-		return fmt.Errorf("cert.domain is required when cert.auto_tls is enabled")
-	}
 	if c.Node.PushInterval < 0 {
 		return fmt.Errorf("node.push_interval must not be negative")
 	}
@@ -781,14 +685,6 @@ func (c *Config) ExpandNodes() []*Config {
 			}
 		}
 
-		// Per-node cert overrides
-		if entry.Cert != nil {
-			nodeCfg.Cert = *entry.Cert
-		}
-		if nodeCfg.Cert.CertDir == "" {
-			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
-		}
-
 		result = append(result, &nodeCfg)
 	}
 	return result
@@ -806,10 +702,14 @@ func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
 	if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {
 		nodeCfg.Kernel.GeoDataDir = c.Kernel.GeoDataDir
 	}
-	nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
 
 	return &nodeCfg
 }
+
+var (
+	logFileMu     sync.Mutex
+	activeLogFile *os.File
+)
 
 func InitLogger(cfg LogConfig) {
 	var minLevel slog.Level
@@ -824,8 +724,14 @@ func InitLogger(cfg LogConfig) {
 		minLevel = slog.LevelInfo
 	}
 
-	var w io.Writer
-	useColor := false
+	logFileMu.Lock()
+	defer logFileMu.Unlock()
+
+	var (
+		w        io.Writer
+		newFile  *os.File
+		useColor bool
+	)
 	switch cfg.Output {
 	case "stdout", "":
 		w = os.Stdout
@@ -847,12 +753,19 @@ func InitLogger(cfg LogConfig) {
 				useColor = term.IsTerminal(int(os.Stdout.Fd()))
 			} else {
 				w = f
+				newFile = f
 				useColor = false
 			}
 		}
 	}
 
+	// Swap nlog writer first (nlog.Init synchronizes against in-flight writes),
+	// then close any previously opened log file to avoid fd leaks on reload.
 	nlog.Init(w, minLevel, useColor)
+	if activeLogFile != nil {
+		_ = activeLogFile.Close()
+	}
+	activeLogFile = newFile
 	// Application logging goes through nlog; silence slog.Default for stray library use.
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 }

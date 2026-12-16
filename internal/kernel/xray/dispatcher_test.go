@@ -2,8 +2,11 @@ package xray
 
 import (
 	"context"
+	stdnet "net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
@@ -404,5 +407,250 @@ func TestLimitDispatcher_VerifyActiveUserRejectsRevokedAndRotatedCredentials(t *
 	ld.UpdateLimitsWithAccounts(map[string]int{}, map[string]string{}, map[string]protocol.Account{}, nil, nil)
 	if err := ld.verifyActiveUser(email, nil); err == nil {
 		t.Fatal("expected revoked user to be rejected")
+	}
+
+	// Fail-closed: when validAccounts map is populated (non-nil) but missing an entry
+	// for an active uid, or when session account is nil, verification must reject.
+	ld.UpdateLimitsWithAccounts(
+		map[string]int{email: 1},
+		map[string]string{email: newID.String()},
+		map[string]protocol.Account{},
+		nil,
+		nil,
+	)
+	if err := ld.verifyActiveUser(email, newAcc); err == nil {
+		t.Fatal("expected missing validAccounts entry to fail closed")
+	}
+	ld.UpdateLimitsWithAccounts(
+		map[string]int{email: 1},
+		map[string]string{email: newID.String()},
+		map[string]protocol.Account{email: newAcc},
+		nil,
+		nil,
+	)
+	if err := ld.verifyActiveUser(email, nil); err == nil {
+		t.Fatal("expected nil session account to fail closed when account policy is active")
+	}
+}
+
+type mockCloseConn struct {
+	stdnet.Conn
+	closed atomic.Bool
+}
+
+func (c *mockCloseConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type blockingInnerDispatcher struct {
+	ctxCancelled atomic.Bool
+	started      chan struct{}
+}
+
+func (b *blockingInnerDispatcher) Type() interface{} { return nil }
+func (b *blockingInnerDispatcher) Start() error      { return nil }
+func (b *blockingInnerDispatcher) Close() error      { return nil }
+func (b *blockingInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*transport.Link, error) {
+	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+}
+func (b *blockingInnerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	b.ctxCancelled.Store(true)
+	return ctx.Err()
+}
+
+func TestLimitDispatcher_CloseUserClosesInboundConnAndCancelsRateLimitedDispatch(t *testing.T) {
+	t.Run("trackLinkWithCancel closes si.Conn on CloseUser", func(t *testing.T) {
+		ld := newTestDispatcher()
+		email := userEmail(1)
+		ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+
+		conn := &mockCloseConn{}
+		ctx, cancel := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.2.3.4"), 12345),
+			User:   &protocol.MemoryUser{Email: email},
+			Conn:   conn,
+		}))
+		defer cancel()
+
+		link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+		ld.trackLinkWithCancel(link, email, "1.2.3.4", true, nil, ctx, cancel)
+
+		if closed := ld.CloseUser(email); closed != 1 {
+			t.Fatalf("CloseUser() = %d, want 1", closed)
+		}
+		if !conn.closed.Load() {
+			t.Fatal("expected si.Conn.Close() to be called on CloseUser")
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected context to be cancelled on CloseUser")
+		}
+	})
+
+	t.Run("dispatchRateLimited cancels child ctx and closes si.Conn on CloseUser", func(t *testing.T) {
+		inner := &blockingInnerDispatcher{started: make(chan struct{}, 1)}
+		ld := &LimitDispatcher{
+			inner:      inner,
+			innerDisp:  inner,
+			limitedIPs: make(map[string]map[string]int),
+		}
+		email := userEmail(1)
+		ld.UpdateLimitsWithUUID(
+			map[string]int{email: 1},
+			map[string]string{email: "uuid-1"},
+			nil,
+			map[string]int{email: 10},
+		)
+
+		conn := &mockCloseConn{}
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.2.3.4"), 12345),
+			User:   &protocol.MemoryUser{Email: email},
+			Conn:   conn,
+		})
+		dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+		if _, err := ld.Dispatch(ctx, dest); err != nil {
+			t.Fatalf("Dispatch() error = %v", err)
+		}
+		select {
+		case <-inner.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for inner DispatchLink")
+		}
+
+		if closed := ld.CloseUser(email); closed != 1 {
+			t.Fatalf("CloseUser() = %d, want 1", closed)
+		}
+		if !conn.closed.Load() {
+			t.Fatal("expected si.Conn.Close() on rate-limited CloseUser")
+		}
+		deadline := time.Now().Add(time.Second)
+		for !inner.ctxCancelled.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !inner.ctxCancelled.Load() {
+			t.Fatal("expected child context passed to inner DispatchLink to be cancelled on CloseUser")
+		}
+	})
+}
+
+func TestLimitDispatcher_GetConnectionStateConcurrentSafety(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 4}, nil)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Concurrent writers mutating limitedIPs via checkDeviceLimit / delConn.
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ip := "10.0.0." + string(rune('1'+id))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					ld.checkDeviceLimit(email, ip, true)
+					ld.delConn(email, ip)
+				}
+			}
+		}(g)
+	}
+
+	// Concurrent readers calling GetConnectionState (previously raced on limitedIPs).
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					alive, _ := ld.GetConnectionState()
+					_ = len(alive)
+				}
+			}
+		}()
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+type captureCtxInnerDispatcher struct {
+	mu          sync.Mutex
+	dispatched  context.Context
+}
+
+func (c *captureCtxInnerDispatcher) Type() interface{} { return nil }
+func (c *captureCtxInnerDispatcher) Start() error      { return nil }
+func (c *captureCtxInnerDispatcher) Close() error      { return nil }
+func (c *captureCtxInnerDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
+	c.mu.Lock()
+	c.dispatched = ctx
+	c.mu.Unlock()
+	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+}
+func (c *captureCtxInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, _ *transport.Link) error {
+	return nil
+}
+
+func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *testing.T) {
+	inner := &captureCtxInnerDispatcher{}
+	ld := &LimitDispatcher{
+		inner:       inner,
+		innerDisp:   inner,
+		limitedIPs:  make(map[string]map[string]int),
+		activeConns: make(map[string]map[uint64]func()),
+	}
+	email := userEmail(1)
+	ld.UpdateLimitsWithUUID(
+		map[string]int{email: 1},
+		map[string]string{email: "uuid-1"},
+		nil,
+		nil, // unlimited speed -> exercises non-rate-limited Dispatch() path
+	)
+
+	conn := &mockCloseConn{}
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: net.TCPDestination(net.ParseAddress("1.2.3.4"), 12345),
+		User:   &protocol.MemoryUser{Email: email},
+		Conn:   conn,
+	})
+	dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+	if _, err := ld.Dispatch(ctx, dest); err != nil {
+		t.Fatalf("Dispatch() error = %v", err)
+	}
+
+	inner.mu.Lock()
+	childCtx := inner.dispatched
+	inner.mu.Unlock()
+	if childCtx == nil {
+		t.Fatal("expected inner Dispatch to receive child context")
+	}
+	if childCtx.Err() != nil {
+		t.Fatalf("expected child context active before CloseUser, got %v", childCtx.Err())
+	}
+
+	if closed := ld.CloseUser(email); closed != 1 {
+		t.Fatalf("CloseUser() = %d, want 1", closed)
+	}
+	if childCtx.Err() == nil {
+		t.Fatal("expected child context passed to unlimited inner Dispatch to be cancelled on CloseUser")
+	}
+	if !conn.closed.Load() {
+		t.Fatal("expected si.Conn.Close() on unlimited CloseUser")
 	}
 }

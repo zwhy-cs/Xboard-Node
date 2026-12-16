@@ -307,11 +307,12 @@ func TestWSClient_EmptyUsersEventDelivered(t *testing.T) {
 	}
 }
 
-func TestWSClient_SyncConfigDecodesPHPObjectMapAndCertMode(t *testing.T) {
+func TestWSClient_SyncConfigDecodesPHPObjectMapAndIgnoresLegacyFields(t *testing.T) {
 	raw := json.RawMessage(`{
 		"config": {
 			"protocol": "vless",
 			"server_port": 443,
+			"tls": 2,
 			"routes": [{"id": 1, "match": {"0": "*.a.com", "2": "*.b.com"}, "action": "block"}],
 			"cert_config": {"mode": "self", "domain": "example.com"}
 		},
@@ -331,9 +332,6 @@ func TestWSClient_SyncConfigDecodesPHPObjectMapAndCertMode(t *testing.T) {
 	if len(cfg.Routes) != 1 || len(cfg.Routes[0].Match) != 2 || cfg.Routes[0].Match[0] != "*.a.com" || cfg.Routes[0].Match[1] != "*.b.com" {
 		t.Fatalf("unexpected decoded routes: %#v", cfg.Routes)
 	}
-	if cfg.CertConfig == nil || cfg.CertConfig.CertMode != "self" {
-		t.Fatalf("expected cert_config.mode normalized to cert_mode=self, got %#v", cfg.CertConfig)
-	}
 }
 
 func TestWSClient_EmptySyncNodesDeliveredAsNonNilSlice(t *testing.T) {
@@ -350,5 +348,58 @@ func TestWSClient_EmptySyncNodesDeliveredAsNonNilSlice(t *testing.T) {
 	}
 	if received[0].Nodes == nil || len(received[0].Nodes) != 0 {
 		t.Fatalf("expected non-nil empty Nodes slice, got %#v", received[0].Nodes)
+	}
+}
+
+func TestWSClient_SendPong(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	pongReceived := make(chan struct{}, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(wsMessage{Event: "auth.success"})
+		for {
+			var msg wsMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Event == "pong" {
+				select {
+				case pongReceived <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	ws := NewWSClient("ws://"+host, "tok", 0, WSClientConfig{MachineID: 1}, func(WSEvent) {}, nil, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go ws.Run(ctx)
+
+	deadline := time.After(2 * time.Second)
+	for !ws.IsConnected() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for ws connection")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	if !ws.SendPong() {
+		t.Fatal("expected SendPong to enqueue pong while connected")
+	}
+
+	select {
+	case <-pongReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pong frame on server")
 	}
 }

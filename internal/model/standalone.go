@@ -36,25 +36,6 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 		})
 	}
 
-	var multiplex *MultiplexConfig
-	if sc.Node.Multiplex != nil {
-		multiplex = &MultiplexConfig{
-			Enabled:        sc.Node.Multiplex.Enabled,
-			Protocol:       sc.Node.Multiplex.Protocol,
-			MaxConnections: sc.Node.Multiplex.MaxConnections,
-			MinStreams:     sc.Node.Multiplex.MinStreams,
-			MaxStreams:     sc.Node.Multiplex.MaxStreams,
-			Padding:        sc.Node.Multiplex.Padding,
-		}
-		if sc.Node.Multiplex.Brutal != nil {
-			multiplex.Brutal = &BrutalConfig{
-				Enabled:  sc.Node.Multiplex.Brutal.Enabled,
-				UpMbps:   sc.Node.Multiplex.Brutal.UpMbps,
-				DownMbps: sc.Node.Multiplex.Brutal.DownMbps,
-			}
-		}
-	}
-
 	return &NodeSpec{
 		Protocol:            sc.Node.Protocol,
 		ListenIP:            sc.Node.ListenIP,
@@ -73,18 +54,6 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 		Flow:                sc.Node.Flow,
 		Decryption:          sc.Node.Decryption,
 		TLSSettings:         cloneAnyMap(sc.Node.TLSSettings),
-		Host:                sc.Node.Host,
-		ServerName:          sc.Node.ServerName,
-		Version:             sc.Node.Version,
-		UpMbps:              sc.Node.UpMbps,
-		DownMbps:            sc.Node.DownMbps,
-		Obfs:                sc.Node.Obfs,
-		ObfsPassword:        sc.Node.ObfsPassword,
-		CongestionControl:   sc.Node.CongestionControl,
-		PaddingScheme:       sc.Node.PaddingScheme,
-		Transport:           sc.Node.Transport,
-		TrafficPattern:      sc.Node.TrafficPattern,
-		Multiplex:           multiplex,
 		AcceptProxyProtocol: sc.Node.AcceptProxyProtocol,
 	}
 }

@@ -1,12 +1,17 @@
 package machine
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/gorilla/websocket"
 )
 
 func newTestOrchestrator() *Orchestrator {
@@ -165,4 +170,96 @@ func TestApplyIntervalsHotUpdatesTickers(t *testing.T) {
 	if o.pullInterval != 5*time.Second || o.pushInterval != 5*time.Second {
 		t.Fatalf("clamped intervals = (%v, %v), want (5s, 5s)", o.pullInterval, o.pushInterval)
 	}
+}
+
+func TestReconcileNodesSendsPongOnNewNode(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	pongCh := make(chan struct{}, 4)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(map[string]any{"event": "auth.success"})
+		for {
+			var msg struct {
+				Event string `json:"event"`
+			}
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Event == "pong" {
+				select {
+				case pongCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	releasePanel := make(chan struct{})
+	panelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-releasePanel
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer panelSrv.Close()
+	panelReleased := false
+	release := func() {
+		if !panelReleased {
+			panelReleased = true
+			close(releasePanel)
+		}
+	}
+	defer release()
+
+	o := New(&config.Config{
+		Panel:   config.PanelConfig{URL: panelSrv.URL},
+		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
+		Kernel:  config.KernelConfig{Type: "xray"},
+	})
+	wsHost := strings.TrimPrefix(wsSrv.URL, "http://")
+	wsClient := panel.NewWSClient("ws://"+wsHost, "tok", 0, panel.WSClientConfig{MachineID: 1}, func(panel.WSEvent) {}, nil, nil)
+
+	wsCtx, wsCancel := context.WithCancel(context.Background())
+	defer wsCancel()
+	o.wsMu.Lock()
+	o.ws = wsClient
+	o.wsCancel = wsCancel
+	o.wsMu.Unlock()
+	go wsClient.Run(wsCtx)
+
+	deadline := time.After(2 * time.Second)
+	for !wsClient.IsConnected() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for machine ws connection")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	defer nodeCancel()
+
+	// Adding a new node must trigger an immediate WS pong so Xboard refreshes node_ws_alive.
+	o.reconcileNodes(nodeCtx, []panel.MachineNode{{ID: 10, Type: "vless", Name: "n10"}})
+	select {
+	case <-pongCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate WS pong after adding new machine node")
+	}
+
+	// Reconciling the exact same node set again (no new nodes) must not emit extra pong.
+	o.reconcileNodes(nodeCtx, []panel.MachineNode{{ID: 10, Type: "vless", Name: "n10"}})
+	select {
+	case <-pongCh:
+		t.Fatal("did not expect WS pong when no new nodes were added")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	release()
+	nodeCancel()
+	o.stopAll()
 }

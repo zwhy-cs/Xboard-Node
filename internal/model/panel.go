@@ -10,41 +10,6 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		return nil
 	}
 
-	var certCfg *config.CertConfig
-	if nc.CertConfig != nil {
-		certCfg = &config.CertConfig{
-			CertMode:    nc.CertConfig.CertMode,
-			Domain:      nc.CertConfig.Domain,
-			Email:       nc.CertConfig.Email,
-			DNSProvider: nc.CertConfig.DNSProvider,
-			DNSEnv:      nc.CertConfig.DNSEnv,
-			HTTPPort:    nc.CertConfig.HTTPPort,
-			CertFile:    nc.CertConfig.CertFile,
-			KeyFile:     nc.CertConfig.KeyFile,
-			CertContent: nc.CertConfig.CertContent,
-			KeyContent:  nc.CertConfig.KeyContent,
-		}
-	}
-
-	var multiplex *MultiplexConfig
-	if nc.Multiplex != nil {
-		multiplex = &MultiplexConfig{
-			Enabled:        nc.Multiplex.Enabled,
-			Protocol:       nc.Multiplex.Protocol,
-			MaxConnections: nc.Multiplex.MaxConnections,
-			MinStreams:     nc.Multiplex.MinStreams,
-			MaxStreams:     nc.Multiplex.MaxStreams,
-			Padding:        nc.Multiplex.Padding,
-		}
-		if nc.Multiplex.Brutal != nil {
-			multiplex.Brutal = &BrutalConfig{
-				Enabled:  nc.Multiplex.Brutal.Enabled,
-				UpMbps:   nc.Multiplex.Brutal.UpMbps,
-				DownMbps: nc.Multiplex.Brutal.DownMbps,
-			}
-		}
-	}
-
 	routes := make([]RouteRule, 0, len(nc.Routes))
 	for _, route := range nc.Routes {
 		routes = append(routes, RouteRule{
@@ -98,9 +63,6 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		CustomOutbounds:     outbounds,
 		CustomRoutes:        cloneMapSlice(nc.CustomRoutes),
 		CustomRouteRules:    customRouteRules,
-		CertConfig:          certCfg,
-		AutoTLS:             nc.AutoTLS,
-		Domain:              nc.Domain,
 		Cipher:              nc.Cipher,
 		Plugin:              nc.Plugin,
 		PluginOpt:           nc.PluginOpt,
@@ -109,18 +71,6 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		Flow:                nc.Flow,
 		Decryption:          nc.Decryption,
 		TLSSettings:         cloneAnyMap(nc.TLSSettings),
-		Host:                nc.Host,
-		ServerName:          nc.ServerName,
-		Version:             nc.Version,
-		UpMbps:              nc.UpMbps,
-		DownMbps:            nc.DownMbps,
-		Obfs:                nc.Obfs,
-		ObfsPassword:        nc.ObfsPassword,
-		CongestionControl:   nc.CongestionControl,
-		PaddingScheme:       string(nc.PaddingScheme),
-		Transport:           nc.Transport,
-		TrafficPattern:      nc.TrafficPattern,
-		Multiplex:           multiplex,
 		AcceptProxyProtocol: nc.AcceptProxyProtocol,
 	}
 }
@@ -147,41 +97,6 @@ func UserSpecsFromPanel(users []panel.User) []UserSpec {
 func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	if n == nil {
 		return nil
-	}
-
-	var certCfg *panel.CertConfig
-	if n.CertConfig != nil {
-		certCfg = &panel.CertConfig{
-			CertMode:    n.CertConfig.CertMode,
-			Domain:      n.CertConfig.Domain,
-			Email:       n.CertConfig.Email,
-			DNSProvider: n.CertConfig.DNSProvider,
-			DNSEnv:      n.CertConfig.DNSEnv,
-			HTTPPort:    n.CertConfig.HTTPPort,
-			CertFile:    n.CertConfig.CertFile,
-			KeyFile:     n.CertConfig.KeyFile,
-			CertContent: n.CertConfig.CertContent,
-			KeyContent:  n.CertConfig.KeyContent,
-		}
-	}
-
-	var multiplex *panel.MultiplexConfig
-	if n.Multiplex != nil {
-		multiplex = &panel.MultiplexConfig{
-			Enabled:        n.Multiplex.Enabled,
-			Protocol:       n.Multiplex.Protocol,
-			MaxConnections: n.Multiplex.MaxConnections,
-			MinStreams:     n.Multiplex.MinStreams,
-			MaxStreams:     n.Multiplex.MaxStreams,
-			Padding:        n.Multiplex.Padding,
-		}
-		if n.Multiplex.Brutal != nil {
-			multiplex.Brutal = &panel.BrutalConfig{
-				Enabled:  n.Multiplex.Brutal.Enabled,
-				UpMbps:   n.Multiplex.Brutal.UpMbps,
-				DownMbps: n.Multiplex.Brutal.DownMbps,
-			}
-		}
 	}
 
 	routes := make([]panel.RouteRule, 0, len(n.Routes))
@@ -237,9 +152,6 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 		CustomOutbounds:     outbounds,
 		CustomRoutes:        cloneMapSlice(n.CustomRoutes),
 		CustomRouteRules:    customRouteRules,
-		CertConfig:          certCfg,
-		AutoTLS:             n.AutoTLS,
-		Domain:              n.Domain,
 		Cipher:              n.Cipher,
 		Plugin:              n.Plugin,
 		PluginOpt:           n.PluginOpt,
@@ -248,18 +160,6 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 		Flow:                n.Flow,
 		Decryption:          n.Decryption,
 		TLSSettings:         cloneAnyMap(n.TLSSettings),
-		Host:                n.Host,
-		ServerName:          n.ServerName,
-		Version:             n.Version,
-		UpMbps:              n.UpMbps,
-		DownMbps:            n.DownMbps,
-		Obfs:                n.Obfs,
-		ObfsPassword:        n.ObfsPassword,
-		CongestionControl:   n.CongestionControl,
-		PaddingScheme:       panel.StringOrArray(n.PaddingScheme),
-		Transport:           n.Transport,
-		TrafficPattern:      n.TrafficPattern,
-		Multiplex:           multiplex,
 		AcceptProxyProtocol: n.AcceptProxyProtocol,
 	}
 }

@@ -36,22 +36,7 @@ type StandaloneNodeConfig struct {
 	Decryption  string         `yaml:"decryption,omitempty"`
 	TLSSettings map[string]any `yaml:"tls_settings,omitempty"`
 
-	Host       string `yaml:"host,omitempty"`
-	ServerName string `yaml:"server_name,omitempty"`
-
-	Version      int    `yaml:"version,omitempty"`
-	UpMbps       int    `yaml:"up_mbps,omitempty"`
-	DownMbps     int    `yaml:"down_mbps,omitempty"`
-	Obfs         string `yaml:"obfs,omitempty"`
-	ObfsPassword string `yaml:"obfs_password,omitempty"`
-
-	CongestionControl string `yaml:"congestion_control,omitempty"`
-	PaddingScheme     string `yaml:"padding_scheme,omitempty"`
-	Transport         string `yaml:"transport,omitempty"`
-	TrafficPattern    string `yaml:"traffic_pattern,omitempty"`
-
-	Multiplex           *StandaloneMultiplexConfig `yaml:"multiplex,omitempty"`
-	AcceptProxyProtocol bool                       `yaml:"accept_proxy_protocol,omitempty"`
+	AcceptProxyProtocol bool `yaml:"accept_proxy_protocol,omitempty"`
 }
 
 type StandaloneRouteRule struct {
@@ -81,22 +66,6 @@ type StandaloneRouteMatch struct {
 type StandaloneRouteAction struct {
 	Type   string `yaml:"type,omitempty"`
 	Target string `yaml:"target,omitempty"`
-}
-
-type StandaloneMultiplexConfig struct {
-	Enabled        bool                    `yaml:"enabled"`
-	Protocol       string                  `yaml:"protocol,omitempty"`
-	MaxConnections int                     `yaml:"max_connections,omitempty"`
-	MinStreams     int                     `yaml:"min_streams,omitempty"`
-	MaxStreams     int                     `yaml:"max_streams,omitempty"`
-	Padding        bool                    `yaml:"padding,omitempty"`
-	Brutal         *StandaloneBrutalConfig `yaml:"brutal,omitempty"`
-}
-
-type StandaloneBrutalConfig struct {
-	Enabled  bool `yaml:"enabled"`
-	UpMbps   int  `yaml:"up_mbps,omitempty"`
-	DownMbps int  `yaml:"down_mbps,omitempty"`
 }
 
 type StandaloneUser struct {

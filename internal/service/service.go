@@ -76,6 +76,8 @@ type Service struct {
 	wsStatusCh       chan controlplane.StatusChange // receives push connectivity notifications
 	wsCancel         context.CancelFunc             // cancels the WS client goroutine
 	wsDisconnectAt   time.Time                      // when WS last disconnected (zero if connected)
+	wsConfigSeq      uint64                         // monotonic counter bumped on WS config updates
+	wsUsersSeq       uint64                         // monotonic counter bumped on WS user updates
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
@@ -85,12 +87,20 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config       *model.NodeSpec
-	users        []model.UserSpec
-	configHash   string
-	userHash     string
-	pushInterval int
-	pullInterval int
+	config                  *model.NodeSpec
+	users                   []model.UserSpec
+	configHash              string
+	userHash                string
+	pushInterval            int
+	pullInterval            int
+	wsConfigSeq             uint64
+	hasWSConfigSeq          bool
+	mailboxConfigVersion    uint64
+	hasMailboxConfigVersion bool
+	wsUsersSeq              uint64
+	hasWSUsersSeq           bool
+	mailboxUsersVersion     uint64
+	hasMailboxVersion       bool
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -301,7 +311,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, kernel.TLSCert{}); err != nil {
+	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config); err != nil {
 		return err
 	}
 
@@ -335,10 +345,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 }
 
 // applyRemoteOverrides updates service-level settings (kernel log level) from
-// the panel's NodeConfig. Panel cert_config is intentionally ignored because
-// the maintained protocols (VLESS REALITY and Shadowsocks) do not use TLS
-// certificates; ignoring leftover cert_config prevents ACME/file cert errors
-// from disrupting startup or hot-reload.
+// the panel's NodeSpec.
 func (s *Service) applyRemoteOverrides(_ context.Context, nc *model.NodeSpec) (bool, error) {
 	if nc == nil {
 		return false, nil
@@ -352,13 +359,6 @@ func (s *Service) applyRemoteOverrides(_ context.Context, nc *model.NodeSpec) (b
 	if s.cfg != nil && targetLogLevel != "" && targetLogLevel != s.cfg.Kernel.LogLevel {
 		nlog.Core().Info("kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", targetLogLevel)
 		s.cfg.Kernel.LogLevel = targetLogLevel
-	}
-
-	if nc.CertConfig != nil {
-		mode := strings.ToLower(strings.TrimSpace(nc.CertConfig.CertMode))
-		if mode != "" && mode != "none" {
-			nlog.Core().Debug("ignoring panel cert_config: vless REALITY and shadowsocks do not use TLS certificates", "cert_mode", nc.CertConfig.CertMode)
-		}
 	}
 
 	return false, nil
@@ -408,8 +408,14 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 }
 
-func (s *Service) syncMailboxUsers(users []model.UserSpec) {
+func (s *Service) syncMailboxUsers(users []model.UserSpec, expectedVersion uint64, hasVersion bool) {
 	if s.machineMailbox == nil {
+		return
+	}
+	if hasVersion {
+		if !s.machineMailbox.SyncUsersBaselineIfUnchanged(users, expectedVersion) {
+			nlog.Core().Debug("skipping mailbox baseline sync: newer WS user update arrived during REST poll")
+		}
 		return
 	}
 	s.machineMailbox.SyncUsersBaseline(users)
@@ -546,9 +552,10 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		newConfigHash := computeConfigHash(event.Config)
 		if newConfigHash == s.lastConfigHash {
+			s.wsConfigSeq++
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, kernel.TLSCert{}); err != nil {
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
@@ -578,12 +585,15 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 				_, _ = s.applyRemoteOverrides(ctx, prevConfig)
 			}
 			s.resetSourceETags()
+			return
 		}
+		s.wsConfigSeq++
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
 			return
 		}
+		s.wsUsersSeq++
 		newHash := computeUserHash(event.Users)
 		if newHash == s.lastUserHash {
 			return
@@ -598,6 +608,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if len(event.DeltaUsers) == 0 {
 			return
 		}
+		s.wsUsersSeq++
 		s.resetSourceETags()
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
@@ -652,6 +663,15 @@ func (s *Service) pullViaAPIAsyncWithOptions(ctx context.Context, force bool) {
 	}
 
 	currentConfigHash := s.lastConfigHash
+	startWSConfigSeq := s.wsConfigSeq
+	startWSUsersSeq := s.wsUsersSeq
+	var startMailboxConfigVersion uint64
+	var startMailboxVersion uint64
+	hasMailboxVersion := s.machineMailbox != nil
+	if hasMailboxVersion {
+		startMailboxConfigVersion = s.machineMailbox.ConfigVersion()
+		startMailboxVersion = s.machineMailbox.UsersVersion()
+	}
 
 	go func() {
 		defer func() {
@@ -673,8 +693,16 @@ func (s *Service) pullViaAPIAsyncWithOptions(ctx context.Context, force bool) {
 		s.pullBackoff.onSuccess()
 
 		result := pullResult{
-			pushInterval: snapshot.PushInterval,
-			pullInterval: snapshot.PullInterval,
+			pushInterval:            snapshot.PushInterval,
+			pullInterval:            snapshot.PullInterval,
+			wsConfigSeq:             startWSConfigSeq,
+			hasWSConfigSeq:          true,
+			mailboxConfigVersion:    startMailboxConfigVersion,
+			hasMailboxConfigVersion: hasMailboxVersion,
+			wsUsersSeq:              startWSUsersSeq,
+			hasWSUsersSeq:           true,
+			mailboxUsersVersion:     startMailboxVersion,
+			hasMailboxVersion:       hasMailboxVersion,
 		}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
@@ -751,12 +779,29 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		configSet   bool
 	)
 
+	// Guard against stale in-flight REST polls clobbering newer real-time WS
+	// config updates that arrived while Poll() was running.
+	if result.config != nil {
+		staleConfig := false
+		if result.hasMailboxConfigVersion && s.machineMailbox != nil && s.machineMailbox.ConfigVersion() != result.mailboxConfigVersion {
+			staleConfig = true
+		}
+		if result.hasWSConfigSeq && s.wsConfigSeq != result.wsConfigSeq {
+			staleConfig = true
+		}
+		if staleConfig {
+			nlog.Core().Debug("ignoring stale REST config snapshot: newer WS config update arrived during poll")
+			s.resetSourceETags()
+			result.config = nil
+		}
+	}
+
 	if result.config != nil && result.configHash == s.lastConfigHash {
 		result.config = nil
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, kernel.TLSCert{}); err != nil {
+		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			s.resetSourceETags()
 			result.config = nil
@@ -781,6 +826,24 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
+	// Guard against stale in-flight REST polls clobbering newer real-time WS
+	// user updates (such as subscription resets) that arrived while Poll() was
+	// running.
+	if result.users != nil {
+		staleUsers := false
+		if result.hasMailboxVersion && s.machineMailbox != nil && s.machineMailbox.UsersVersion() != result.mailboxUsersVersion {
+			staleUsers = true
+		}
+		if result.hasWSUsersSeq && s.wsUsersSeq != result.wsUsersSeq {
+			staleUsers = true
+		}
+		if staleUsers {
+			nlog.Core().Debug("ignoring stale REST user snapshot: newer WS user update arrived during poll")
+			s.resetSourceETags()
+			result.users = nil
+		}
+	}
+
 	var (
 		usersChanged bool
 		prevUsers    []model.UserSpec
@@ -791,23 +854,23 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 		if usersChanged && !configChanged {
 			if s.applyUserUpdate(ctx, result.users, result.userHash) {
-				s.syncMailboxUsers(result.users)
+				s.syncMailboxUsers(result.users, result.mailboxUsersVersion, result.hasMailboxVersion)
 			} else {
 				s.resetSourceETags()
 			}
 		} else if usersChanged {
 			prevUsers, prevUserHash = s.prepareUserState(result.users)
 		} else if !configChanged {
-			// Keep Machine mode NodeMailbox baseline authoritative even when
-			// userHash already matches s.lastUserHash.
-			s.syncMailboxUsers(result.users)
+			// Keep Machine mode NodeMailbox baseline authoritative when no newer
+			// WS user update arrived during the poll.
+			s.syncMailboxUsers(result.users, result.mailboxUsersVersion, result.hasMailboxVersion)
 		}
 	}
 
 	if configChanged {
 		if s.applyChanges(ctx, true, false) {
 			if result.users != nil {
-				s.syncMailboxUsers(result.users)
+				s.syncMailboxUsers(result.users, result.mailboxUsersVersion, result.hasMailboxVersion)
 			}
 		} else {
 			if configSet {
@@ -827,7 +890,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 				// subscription resets) are never silently lost on config reload failure.
 				s.restoreUserState(prevUsers, prevUserHash)
 				if s.applyUserUpdate(ctx, result.users, result.userHash) {
-					s.syncMailboxUsers(result.users)
+					s.syncMailboxUsers(result.users, result.mailboxUsersVersion, result.hasMailboxVersion)
 				} else {
 					s.resetSourceETags()
 				}
@@ -880,7 +943,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	if err := s.kernel.Start(nc, users, kernel.TLSCert{}); err != nil {
+	if err := s.kernel.Start(nc, users); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
 	}
@@ -960,6 +1023,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if newHash != "" {
 		s.lastUserHash = newHash
 	}
+	s.appliedState.Users = append([]model.UserSpec(nil), users...)
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
 	}
@@ -998,6 +1062,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.appliedState.Users = append([]model.UserSpec(nil), merged...)
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
@@ -1026,6 +1091,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		if len(filtered) == 0 {
 			s.appliedState.Users = nil
+		} else {
+			s.appliedState.Users = append([]model.UserSpec(nil), filtered...)
 		}
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
@@ -1101,7 +1168,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	// If config changed, delegate to kernel.Reload.
 	if configChanged && s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, kernel.TLSCert{}); err != nil {
+		if err := s.kernel.Reload(s.lastConfig, s.lastUsers); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 			return s.startKernel(s.lastConfig, s.lastUsers)
 		}
@@ -1354,20 +1421,20 @@ func (s *Service) reportDevices() {
 
 // ─── Runtime validation ─────────────────────────────────────────────────
 
-func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
+func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec) error {
 	if spec == nil {
 		return fmt.Errorf("node spec is nil")
 	}
 	if !containsString(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfgKernelType(cfg))
 	}
-	if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
+	if err := validateProtocolRequirements(spec, cfgKernelType(cfg)); err != nil {
 		return err
 	}
 	return nil
 }
 
-func validateTLSRequirements(spec *model.NodeSpec, _ kernel.TLSCert, kernelType string) error {
+func validateProtocolRequirements(spec *model.NodeSpec, kernelType string) error {
 	switch spec.Protocol {
 	case "vless":
 		if spec.TLS != 2 {

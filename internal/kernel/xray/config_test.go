@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/xtls/xray-core/app/proxyman"
@@ -55,7 +55,7 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers)
 	outbounds := cfg["outbounds"].([]M)
 
 	// Since we overrode both 'direct' and 'block', the result should contain
@@ -130,7 +130,7 @@ func TestBuildConfig_SupportedProtocols_ValidJSON(t *testing.T) {
 
 	for _, tc := range protocols {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers, kernel.TLSCert{})
+			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers)
 
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -162,14 +162,14 @@ func TestBuildConfig_RejectsUnsupportedProtocolsAndNonRealityVLESS(t *testing.T)
 	unsupported := []panel.NodeConfig{
 		{Protocol: "vmess", ServerPort: 10086},
 		{Protocol: "trojan", ServerPort: 443, TLS: 1},
-		{Protocol: "hysteria", Version: 2, ServerPort: 8443},
+		{Protocol: "hysteria", ServerPort: 8443},
 		{Protocol: "socks", ServerPort: 1080},
 		{Protocol: "http", ServerPort: 8080},
 		{Protocol: "vless", ServerPort: 443, TLS: 0},
 		{Protocol: "vless", ServerPort: 443, TLS: 1},
 	}
 	for _, nc := range unsupported {
-		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 		if _, ok := cfg["inbounds"]; ok {
 			t.Errorf("expected no inbound for unsupported protocol=%s tls=%d", nc.Protocol, nc.TLS)
 		}
@@ -190,7 +190,7 @@ func TestBuildConfig_OutboundProxyTagUsesDialerProxy(t *testing.T) {
 			},
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	outbounds := cfg["outbounds"].([]M)
 	var relay M
 	for _, ob := range outbounds {
@@ -225,7 +225,7 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 			"server_name": "example.com",
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -404,7 +404,7 @@ func TestBuildConfig_StatsEnabled(t *testing.T) {
 		ServerPort: 10086,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -434,7 +434,7 @@ func TestBuildConfig_Shadowsocks_MultiUserTraditional(t *testing.T) {
 		ServerPort: 8388,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -467,7 +467,7 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 		Cipher:     "2022-blake3-aes-128-gcm",
 		ServerKey:  "server-key",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -500,7 +500,7 @@ func TestBuildConfig_RealityServerPort(t *testing.T) {
 			"server_port": "8443",
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	inbounds := cfg["inbounds"].([]M)
 	ss := inbounds[0]["streamSettings"].(M)
 	reality := ss["realitySettings"].(M)
@@ -537,7 +537,7 @@ func TestBuildRouting_PanelRulePrefixesAndRawIPAndDNS(t *testing.T) {
 			},
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	routing := cfg["routing"].(M)
 	rules := routing["rules"].([]M)
 
@@ -598,7 +598,7 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers)
 
 	dnsCfg, ok := cfg["dns"].(M)
 	if !ok {
@@ -648,7 +648,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 		Cipher:     "2022-blake3-aes-128-gcm",
 		ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers)
 	ib := cfg["inbounds"].([]M)[0]
 
 	if _, hasSniffing := ib["sniffing"]; hasSniffing {
@@ -700,7 +700,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 	ncWithRules.Routes = []panel.RouteRule{
 		{ID: 1, Match: []string{"*.example.com"}, Action: "block"},
 	}
-	cfg2 := buildConfig(testKernelCfg, testNodeSpec(&ncWithRules), testUsers, kernel.TLSCert{})
+	cfg2 := buildConfig(testKernelCfg, testNodeSpec(&ncWithRules), testUsers)
 	ib2 := cfg2["inbounds"].([]M)[0]
 
 	sniff, ok := ib2["sniffing"].(M)
@@ -735,7 +735,7 @@ func TestBuildConfig_RealityTransportEnforcement(t *testing.T) {
 					"server_name": "www.example.com",
 				},
 			}
-			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 			if err != nil {
 				t.Fatalf("expected transport %q to succeed, got error: %v", allowed, err)
 			}
@@ -761,7 +761,7 @@ func TestBuildConfig_RealityTransportEnforcement(t *testing.T) {
 					"server_name": "www.example.com",
 				},
 			}
-			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 			if err == nil {
 				t.Fatalf("expected REALITY transport %q to fail buildConfigValidated", rejected)
 			}
@@ -787,7 +787,7 @@ func TestBuildConfig_RealityShortIDsAndDerivedServerNames(t *testing.T) {
 				"dest":        "www.microsoft.com:443",
 			},
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -825,7 +825,7 @@ func TestBuildConfig_RealityShortIDsAndDerivedServerNames(t *testing.T) {
 				"server_port": "8443",
 			},
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -859,7 +859,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			Cipher:     " 2022-BLAKE3-AES-128-GCM ",
 			ServerKey:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -875,7 +875,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     " AES-256-GCM ",
 		}
-		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
 		if err != nil {
 			t.Fatalf("buildConfigValidated failed: %v", err)
 		}
@@ -892,7 +892,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			Cipher:     "2022-blake3-chacha20-poly1305",
 			ServerKey:  base64.StdEncoding.EncodeToString(make([]byte, 32)),
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected 2022-blake3-chacha20-poly1305 to be rejected")
 		}
 	})
@@ -903,7 +903,7 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     "2022-blake3-aes-128-gcm",
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected SS2022 without server_key to be rejected")
 		}
 	})
@@ -914,8 +914,158 @@ func TestBuildConfig_ShadowsocksCipherNormalizationAndValidation(t *testing.T) {
 			ServerPort: 8388,
 			Cipher:     "aes-128-cfb",
 		}
-		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{}); err == nil {
+		if _, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers); err == nil {
 			t.Fatal("expected unknown cipher aes-128-cfb to be rejected")
 		}
 	})
+}
+
+func TestBuildConfig_DirectAlwaysFirstAndAllDomainOutboundsForceIPv4(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 8388,
+		Cipher:     "aes-128-gcm",
+		CustomOutbounds: []panel.OutboundConfig{
+			{
+				Tag:      "warp",
+				Protocol: "socks",
+				Settings: map[string]any{"servers": []any{map[string]any{"address": "warp.example.com", "port": 1080}}},
+			},
+			{
+				Tag:      "direct",
+				Protocol: "freedom",
+				Settings: map[string]any{"domainStrategy": "UseIPv6"},
+			},
+		},
+	}
+
+	cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+	if err != nil {
+		t.Fatalf("buildConfigValidated: %v", err)
+	}
+	outbounds := cfg["outbounds"].([]M)
+	if len(outbounds) < 3 {
+		t.Fatalf("expected at least 3 outbounds, got %d", len(outbounds))
+	}
+	if outbounds[0]["tag"] != "direct" {
+		t.Fatalf("outbounds[0].tag = %v, want direct (must always be first)", outbounds[0]["tag"])
+	}
+
+	for _, ob := range outbounds {
+		proto, _ := ob["protocol"].(string)
+		switch proto {
+		case "blackhole", "dns", "loopback":
+			if ss, ok := ob["streamSettings"].(M); ok && ss != nil {
+				t.Fatalf("non-resolving outbound %v (%s) should not get streamSettings: %v", ob["tag"], proto, ss)
+			}
+		default:
+			ss, ok := ob["streamSettings"].(M)
+			if !ok || ss == nil {
+				t.Fatalf("outbound %v (%s) missing streamSettings", ob["tag"], proto)
+			}
+			sockopt, ok := ss["sockopt"].(M)
+			if !ok || sockopt["domainStrategy"] != "ForceIPv4" {
+				t.Fatalf("outbound %v (%s) sockopt.domainStrategy = %v, want ForceIPv4", ob["tag"], proto, sockopt)
+			}
+		}
+	}
+
+	// Ensure Xray-core v26.11.9 parses the resulting config cleanly.
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON)); err != nil {
+		t.Fatalf("serial.LoadJSONConfig failed: %v", err)
+	}
+}
+
+func TestBuildConfig_VLESSFlowFilteredByTransport(t *testing.T) {
+	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+	for _, tc := range []struct {
+		network  string
+		wantFlow string
+	}{
+		{network: "", wantFlow: "xtls-rprx-vision"},
+		{network: "tcp", wantFlow: "xtls-rprx-vision"},
+		{network: "raw", wantFlow: "xtls-rprx-vision"},
+		{network: "xhttp", wantFlow: ""},
+		{network: "splithttp", wantFlow: ""},
+		{network: "grpc", wantFlow: ""},
+	} {
+		t.Run("network_"+tc.network, func(t *testing.T) {
+			nc := panel.NodeConfig{
+				Protocol:   "vless",
+				ServerPort: 443,
+				Network:    tc.network,
+				TLS:        2,
+				Flow:       "xtls-rprx-vision",
+				TLSSettings: map[string]interface{}{
+					"private_key": validPK,
+					"server_name": "www.example.com",
+				},
+			}
+			cfg, err := buildConfigValidated(testKernelCfg, testNodeSpec(&nc), testUsers)
+			if err != nil {
+				t.Fatalf("buildConfigValidated(%s): %v", tc.network, err)
+			}
+			ib := cfg["inbounds"].([]M)[0]
+			clients := ib["settings"].(M)["clients"].([]M)
+			gotFlow, _ := clients[0]["flow"].(string)
+			if gotFlow != tc.wantFlow {
+				t.Fatalf("network=%q client flow = %q, want %q", tc.network, gotFlow, tc.wantFlow)
+			}
+		})
+	}
+}
+
+func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
+	sharedOutbound := map[string]any{
+		"tag":      "extra-direct",
+		"protocol": "freedom",
+		"settings": map[string]any{
+			"domainStrategy": "UseIPv6",
+		},
+	}
+	kcfg := config.KernelConfig{
+		Type:           "xray",
+		LogLevel:       "info",
+		CustomOutbound: []map[string]any{sharedOutbound},
+	}
+	panelOutboundSettings := map[string]any{
+		"domainStrategy": "UseIPv6",
+	}
+	nc := testNodeSpec(&panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 8388,
+		Cipher:     "aes-128-gcm",
+		CustomOutbounds: []panel.OutboundConfig{
+			{Tag: "panel-direct", Protocol: "freedom", Settings: panelOutboundSettings},
+		},
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if _, err := buildConfigValidated(kcfg, nc, testUsers); err != nil {
+					t.Errorf("buildConfigValidated error: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if _, hasSS := sharedOutbound["streamSettings"]; hasSS {
+		t.Fatalf("shared CustomOutbound map was mutated in-place: %+v", sharedOutbound)
+	}
+	if sharedOutbound["settings"].(map[string]any)["domainStrategy"] != "UseIPv6" {
+		t.Fatalf("shared CustomOutbound.settings was mutated in-place: %+v", sharedOutbound["settings"])
+	}
+	if panelOutboundSettings["domainStrategy"] != "UseIPv6" {
+		t.Fatalf("panel CustomOutbounds.Settings was mutated in-place: %+v", panelOutboundSettings)
+	}
 }

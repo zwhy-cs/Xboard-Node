@@ -1,8 +1,10 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	xrayCore "github.com/xtls/xray-core/core"
 	xraystats "github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -413,7 +416,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		x.users = oldUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec) error {
 			rebuildCalled = true
 			return nil
 		}
@@ -444,7 +447,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		x.users = oldUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec) error {
 			rebuildCalled = true
 			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
 				t.Fatalf("unexpected rebuild users: %+v", users)
@@ -477,7 +480,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		x.users = oldUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec) error {
 			rebuildCalled = true
 			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
 				t.Fatalf("unexpected rebuild users: %+v", users)
@@ -515,7 +518,7 @@ func TestXrayUpdateUsersFallbackOnRemoveOrAddFailure(t *testing.T) {
 		x.users = oldUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec) error {
 			rebuildCalled = true
 			return errors.New("restart failed")
 		}
@@ -545,7 +548,7 @@ func TestXrayUpdateUsersFallbackOnRemoveOrAddFailure(t *testing.T) {
 		x.users = oldUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) error {
+		x.rebuildFn = func(_ *model.NodeSpec, users []model.UserSpec) error {
 			rebuildCalled = true
 			if len(users) != 1 || users[0].UUID != newUsers[0].UUID {
 				t.Fatalf("unexpected rebuild users: %+v", users)
@@ -586,7 +589,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		x.users = allUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+		x.rebuildFn = func(*model.NodeSpec, []model.UserSpec) error {
 			rebuildCalled = true
 			return nil
 		}
@@ -617,7 +620,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		x.users = allUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec, _ kernel.TLSCert) error {
+		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec) error {
 			rebuildCalled = true
 			if len(kept) != 1 || kept[0].ID != 2 {
 				t.Fatalf("unexpected rebuild kept users: %+v", kept)
@@ -647,7 +650,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		x.users = allUsers
 		x.lastKernelHash = initialHash
 		x.userManagerOverride = um
-		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec, _ kernel.TLSCert) error {
+		x.rebuildFn = func(_ *model.NodeSpec, kept []model.UserSpec) error {
 			rebuildCalled = true
 			if len(kept) != 1 || kept[0].ID != 2 {
 				t.Fatalf("unexpected rebuild kept users: %+v", kept)
@@ -666,4 +669,316 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 			t.Fatalf("removed = %d, want 1", removed)
 		}
 	})
+}
+
+func TestXrayUpdateDispatcherLimitsFailClosedOnInvalidUser(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	ld := newTestDispatcher()
+	x.limitDispatcher = ld
+	x.protocol = "vless"
+	x.nodeConfig = &model.NodeSpec{Protocol: "vless", TLS: 2}
+
+	// User 1 has a valid UUID; User 2 has a malformed UUID so toMemoryUser fails.
+	users := []model.UserSpec{
+		{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
+		{ID: 2, UUID: "not-a-valid-uuid"},
+	}
+	x.updateDispatcherLimits(users)
+
+	mu1, err := toMemoryUser("vless", x.nodeConfig, users[0])
+	if err != nil {
+		t.Fatalf("toMemoryUser(user 1): %v", err)
+	}
+	if err := ld.verifyActiveUser(userEmail(1), mu1.Account); err != nil {
+		t.Fatalf("expected valid user 1 to pass verifyActiveUser, got %v", err)
+	}
+	// User 2 failed toMemoryUser -> must fail closed (rejected), never bypass verification.
+	if err := ld.verifyActiveUser(userEmail(2), mu1.Account); err == nil {
+		t.Fatal("expected user 2 with failed toMemoryUser to be rejected (fail-closed)")
+	}
+}
+
+func TestXrayHarvestStatsPreservesTrafficAcrossInstanceSwap(t *testing.T) {
+	users := []model.UserSpec{{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}}
+	x, oldMgr := newStatsBackedXray(t, "vless", users, newTestDispatcher())
+	oldUp := mustRegisterCounter(t, oldMgr, counterName(1, "uplink"))
+	oldDown := mustRegisterCounter(t, oldMgr, counterName(1, "downlink"))
+
+	// Initial traffic read by ticker.
+	oldUp.Add(100)
+	oldDown.Add(200)
+	t1, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil || t1[1] != [2]int64{100, 200} {
+		t.Fatalf("initial traffic = (%v, %v), want [100 200]", t1, err)
+	}
+
+	// Unread traffic accumulated right before hot-reload.
+	oldUp.Add(35)
+	oldDown.Add(45)
+
+	// Simulate hot-reload: harvest old instance before swapping to a brand-new instance.
+	x.mu.Lock()
+	x.harvestStatsLocked(x.instance, x.users)
+	newMgr := newStatsManager(t)
+	newInst := new(xrayCore.Instance)
+	if err := newInst.AddFeature(newMgr); err != nil {
+		t.Fatalf("AddFeature: %v", err)
+	}
+	x.instance = newInst
+	x.mu.Unlock()
+
+	newUp := mustRegisterCounter(t, newMgr, counterName(1, "uplink"))
+	newDown := mustRegisterCounter(t, newMgr, counterName(1, "downlink"))
+	newUp.Add(15)
+	newDown.Add(25)
+
+	t2, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil {
+		t.Fatalf("GetUserTraffic after reload error = %v", err)
+	}
+	// 100+35+15 = 150, 200+45+25 = 270 (no bytes lost on reload).
+	if t2[1] != [2]int64{150, 270} {
+		t.Fatalf("cumulative traffic after reload = %v, want [150 270]", t2[1])
+	}
+}
+
+func TestXrayToMemoryUser_VLESSFlowFilteredByTransport(t *testing.T) {
+	u := model.UserSpec{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
+
+	for _, tc := range []struct {
+		network  string
+		wantFlow string
+	}{
+		{network: "", wantFlow: "xtls-rprx-vision"},
+		{network: "tcp", wantFlow: "xtls-rprx-vision"},
+		{network: "raw", wantFlow: "xtls-rprx-vision"},
+		{network: "xhttp", wantFlow: ""},
+		{network: "splithttp", wantFlow: ""},
+		{network: "grpc", wantFlow: ""},
+	} {
+		mu, err := toMemoryUser("vless", &model.NodeSpec{
+			Protocol: "vless",
+			TLS:      2,
+			Network:  tc.network,
+			Flow:     "xtls-rprx-vision",
+		}, u)
+		if err != nil {
+			t.Fatalf("toMemoryUser(network=%q) error = %v", tc.network, err)
+		}
+		acc := mu.Account.(*vless.MemoryAccount)
+		if acc.Flow != tc.wantFlow {
+			t.Fatalf("network=%q account.Flow = %q, want %q", tc.network, acc.Flow, tc.wantFlow)
+		}
+	}
+}
+
+func TestXrayReloadDoesNotPolluteDispatcherOnInvalidConfig(t *testing.T) {
+	oldNC := &model.NodeSpec{Protocol: "shadowsocks", Cipher: "aes-128-gcm", ServerPort: 8388}
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde", DeviceLimit: 2}}
+	newUsers := []model.UserSpec{{ID: 1, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db", DeviceLimit: 5}}
+
+	ld := newTestDispatcher()
+	x := New(config.KernelConfig{Type: "xray"})
+	x.instance = new(xrayCore.Instance)
+	x.limitDispatcher = ld
+	x.protocol = "shadowsocks"
+	x.nodeConfig = oldNC
+	x.users = oldUsers
+	x.lastKernelHash = kernel.ComputeHash(oldNC, oldUsers)
+	x.updateDispatcherLimits(oldUsers)
+
+	oldAcc, err := toMemoryUser("shadowsocks", oldNC, oldUsers[0])
+	if err != nil {
+		t.Fatalf("toMemoryUser: %v", err)
+	}
+
+	// Reload with an invalid config (unsupported protocol) must fail without
+	// mutating the still-running instance's LimitDispatcher.
+	badNC := &model.NodeSpec{Protocol: "vmess", ServerPort: 8388}
+	if err := x.Reload(badNC, newUsers); err == nil {
+		t.Fatal("expected Reload with invalid protocol to fail")
+	}
+
+	if err := ld.verifyActiveUser(userEmail(1), oldAcc.Account); err != nil {
+		t.Fatalf("expected old credentials to remain valid after failed Reload, got %v", err)
+	}
+	if got := ld.deviceLimits[userEmail(1)]; got != 2 {
+		t.Fatalf("deviceLimits after failed Reload = %d, want 2", got)
+	}
+}
+
+func TestXrayRemoveUsersAndUpdateUsersHarvestStatsBeforeRemoval(t *testing.T) {
+	t.Run("RemoveUsers harvests removed user stats before dropping from x.users", func(t *testing.T) {
+		users := []model.UserSpec{
+			{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
+			{ID: 2, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"},
+		}
+		x, mgr := newStatsBackedXray(t, "vless", users, newTestDispatcher())
+		x.nodeConfig = &model.NodeSpec{Protocol: "vless", TLS: 2, ServerPort: 443}
+		x.userManagerOverride = &stubUserManager{}
+
+		up1 := mustRegisterCounter(t, mgr, counterName(1, "uplink"))
+		down1 := mustRegisterCounter(t, mgr, counterName(1, "downlink"))
+		up1.Add(42)
+		down1.Add(84)
+
+		if _, err := x.RemoveUsers([]model.UserSpec{users[0]}); err != nil {
+			t.Fatalf("RemoveUsers() error = %v", err)
+		}
+		if got := x.cumTraffic[1]; got != [2]int64{42, 84} {
+			t.Fatalf("cumTraffic[1] after RemoveUsers = %v, want [42 84]", got)
+		}
+	})
+
+	t.Run("UpdateUsers to empty harvests unread stats before Stop", func(t *testing.T) {
+		users := []model.UserSpec{{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}}
+		x, mgr := newStatsBackedXray(t, "vless", users, newTestDispatcher())
+		x.nodeConfig = &model.NodeSpec{Protocol: "vless", TLS: 2, ServerPort: 443}
+
+		up1 := mustRegisterCounter(t, mgr, counterName(1, "uplink"))
+		down1 := mustRegisterCounter(t, mgr, counterName(1, "downlink"))
+		up1.Add(111)
+		down1.Add(222)
+
+		if _, _, err := x.UpdateUsers(nil); err != nil {
+			t.Fatalf("UpdateUsers(nil) error = %v", err)
+		}
+		if got := x.cumTraffic[1]; got != [2]int64{111, 222} {
+			t.Fatalf("cumTraffic[1] after UpdateUsers(nil) = %v, want [111 222]", got)
+		}
+	})
+}
+
+func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
+	oldUUID := "279d4f89-3a2c-488d-a67c-2d39a72acdde"
+	newUUID := "4d5965c8-a60c-452a-a943-af83ec0bb0db"
+	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	validSS2022Key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+
+	cases := []struct {
+		name string
+		nc   *model.NodeSpec
+	}{
+		{
+			name: "vless-reality",
+			nc: &model.NodeSpec{
+				Protocol:   "vless",
+				ServerPort: 14450,
+				Network:    "tcp",
+				TLS:        2,
+				Flow:       "xtls-rprx-vision",
+				TLSSettings: map[string]any{
+					"private_key": validPK,
+					"server_name": "www.example.com",
+				},
+			},
+		},
+		{
+			name: "shadowsocks-aead",
+			nc: &model.NodeSpec{
+				Protocol:   "shadowsocks",
+				ServerPort: 14451,
+				Cipher:     "aes-128-gcm",
+			},
+		},
+		{
+			name: "shadowsocks-2022",
+			nc: &model.NodeSpec{
+				Protocol:   "shadowsocks",
+				ServerPort: 14452,
+				Cipher:     "2022-blake3-aes-128-gcm",
+				ServerKey:  validSS2022Key,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initialUsers := []model.UserSpec{{ID: 1, UUID: oldUUID}}
+			rotatedUsers := []model.UserSpec{{ID: 1, UUID: newUUID}}
+
+			cfg, err := buildConfigValidated(config.KernelConfig{Type: "xray", LogLevel: "warn"}, tc.nc, initialUsers)
+			if err != nil {
+				t.Fatalf("buildConfigValidated: %v", err)
+			}
+			rawJSON, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON))
+			if err != nil {
+				t.Fatalf("serial.LoadJSONConfig: %v", err)
+			}
+
+			xrayCreationMu.Lock()
+			globalLimitDispatcher.Store(nil)
+			inst, err := xrayCore.New(pbCfg)
+			ld := globalLimitDispatcher.Swap(nil)
+			xrayCreationMu.Unlock()
+			if err != nil {
+				t.Fatalf("xrayCore.New: %v", err)
+			}
+			defer inst.Close()
+
+			x := New(config.KernelConfig{Type: "xray", LogLevel: "warn"})
+			x.instance = inst
+			x.limitDispatcher = ld
+			x.nodeConfig = tc.nc
+			x.protocol = tc.nc.Protocol
+			x.inboundTag = tc.nc.Protocol + "-in"
+			x.users = initialUsers
+			x.lastKernelHash = kernel.ComputeHash(tc.nc, initialUsers)
+			x.running.Store(true)
+			applyDispatcherConfig(ld, tc.nc.Protocol, tc.nc, initialUsers, nil)
+
+			oldMU, err := toMemoryUser(tc.nc.Protocol, tc.nc, initialUsers[0])
+			if err != nil {
+				t.Fatalf("toMemoryUser(old): %v", err)
+			}
+			newMU, err := toMemoryUser(tc.nc.Protocol, tc.nc, rotatedUsers[0])
+			if err != nil {
+				t.Fatalf("toMemoryUser(new): %v", err)
+			}
+
+			// Simulate an active connection for user@1 before subscription reset.
+			r := &interruptTrackingReader{}
+			w := &interruptTrackingWriter{}
+			ld.trackLink(&transport.Link{Reader: r, Writer: w}, userEmail(1), "1.2.3.4", true, nil, context.Background())
+
+			// Rotate UUID via real xray UserManager (AddUsers delta path used by Xboard resetSecurity).
+			added, err := x.AddUsers(rotatedUsers)
+			if err != nil {
+				t.Fatalf("AddUsers(rotated) error = %v", err)
+			}
+			if added != 1 {
+				t.Fatalf("added = %d, want 1", added)
+			}
+			if !r.interrupted.Load() || !w.interrupted.Load() {
+				t.Fatalf("expected active connection for old UUID to be interrupted")
+			}
+
+			// Verify real xray inbound UserManager now holds the new account.
+			x.mu.Lock()
+			um, err := x.getUserManager()
+			x.mu.Unlock()
+			if err != nil {
+				t.Fatalf("getUserManager: %v", err)
+			}
+			gotUser := um.GetUser(context.Background(), userEmail(1))
+			if gotUser == nil || !newMU.Account.Equals(gotUser.Account) {
+				t.Fatalf("real UserManager did not update account to new UUID: got=%+v", gotUser)
+			}
+			if oldMU.Account.Equals(gotUser.Account) {
+				t.Fatal("real UserManager still matches old UUID after rotation")
+			}
+
+			// Verify LimitDispatcher rejects old credentials and accepts new credentials.
+			if err := ld.verifyActiveUser(userEmail(1), oldMU.Account); err == nil {
+				t.Fatal("expected LimitDispatcher to reject old credentials after rotation")
+			}
+			if err := ld.verifyActiveUser(userEmail(1), newMU.Account); err != nil {
+				t.Fatalf("expected LimitDispatcher to accept new credentials, got %v", err)
+			}
+		})
+	}
 }

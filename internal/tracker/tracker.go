@@ -248,6 +248,12 @@ func (t *Tracker) CurrentOnline() map[int]int {
 func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if data == nil {
+		return
+	}
+	// Reset change-detection hash so the next FlushAliveIPs() retries reporting
+	// even if the live snapshot has not changed since the failed push.
+	t.lastAliveIPsHash = ""
 	for uid, ipList := range data {
 		ips := t.aliveIPsBuf[uid]
 		if ips == nil {

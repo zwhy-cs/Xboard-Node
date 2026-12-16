@@ -31,6 +31,8 @@ type NodeMailbox struct {
 	dirtyDevices     bool
 	needsReconcile   bool
 	hasFullUserState bool
+	configVersion    uint64
+	usersVersion     uint64
 	notifyCh         chan struct{}
 }
 
@@ -60,20 +62,58 @@ func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpe
 	}
 }
 
+// ConfigVersion returns the monotonic version counter for WS config updates
+// (incremented on every EventSyncConfig). Callers capture this before an async
+// REST poll so stale poll snapshots cannot revert newer real-time WS config updates.
+func (m *NodeMailbox) ConfigVersion() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configVersion
+}
+
+// UsersVersion returns the monotonic version counter for WS user updates
+// (incremented on every EventSyncUsers / EventSyncUserDelta). Callers capture
+// this before an async REST poll so stale poll snapshots cannot overwrite newer
+// real-time WS user updates (such as subscription resets).
+func (m *NodeMailbox) UsersVersion() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.usersVersion
+}
+
 // SyncUsersBaseline replaces the mailbox's user baseline with an authoritative
-// full snapshot obtained outside the mailbox (e.g., REST polling). Clearing
-// dirtyUsers/needsReconcile prevents a subsequent WS sync.user.delta event from
-// applying on top of stale users and resurrecting revoked/rotated UUIDs.
+// full snapshot obtained outside the mailbox (e.g., REST polling), unless
+// unread WS user updates are pending.
 func (m *NodeMailbox) SyncUsersBaseline(users []model.UserSpec) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dirtyUsers {
+		return
+	}
 	m.users = cloneUsers(users)
 	m.hasFullUserState = true
-	m.dirtyUsers = false
 	m.needsReconcile = false
-	m.mu.Unlock()
+}
+
+// SyncUsersBaselineIfUnchanged updates the mailbox's user baseline only when no
+// WS user update has occurred since expectedVersion and no unread WS user state
+// is pending. Returns true if the baseline was updated.
+func (m *NodeMailbox) SyncUsersBaselineIfUnchanged(users []model.UserSpec, expectedVersion uint64) bool {
+	if users == nil {
+		users = []model.UserSpec{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.usersVersion != expectedVersion || m.dirtyUsers {
+		return false
+	}
+	m.users = cloneUsers(users)
+	m.hasFullUserState = true
+	m.needsReconcile = false
+	return true
 }
 
 func (m *NodeMailbox) Apply(event Event) {
@@ -85,6 +125,7 @@ func (m *NodeMailbox) Apply(event Event) {
 		if event.Config != nil {
 			m.config = cloneNodeSpec(event.Config)
 			m.dirtyConfig = true
+			m.configVersion++
 			changed = true
 		}
 	case EventSyncUsers:
@@ -92,6 +133,7 @@ func (m *NodeMailbox) Apply(event Event) {
 			m.users = cloneUsers(event.Users)
 			m.dirtyUsers = true
 			m.hasFullUserState = true
+			m.usersVersion++
 			changed = true
 		}
 	case EventSyncDevices:
@@ -102,6 +144,7 @@ func (m *NodeMailbox) Apply(event Event) {
 		}
 	case EventSyncUserDelta:
 		if len(event.DeltaUsers) > 0 {
+			m.usersVersion++
 			if !m.hasFullUserState {
 				m.needsReconcile = true
 				changed = true
@@ -194,24 +237,6 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 	}
 	if spec.CustomRouteRules != nil {
 		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
-	}
-	if spec.CertConfig != nil {
-		certCopy := *spec.CertConfig
-		if spec.CertConfig.DNSEnv != nil {
-			certCopy.DNSEnv = make(map[string]string, len(spec.CertConfig.DNSEnv))
-			for k, v := range spec.CertConfig.DNSEnv {
-				certCopy.DNSEnv[k] = v
-			}
-		}
-		clone.CertConfig = &certCopy
-	}
-	if spec.Multiplex != nil {
-		muxCopy := *spec.Multiplex
-		if spec.Multiplex.Brutal != nil {
-			brutalCopy := *spec.Multiplex.Brutal
-			muxCopy.Brutal = &brutalCopy
-		}
-		clone.Multiplex = &muxCopy
 	}
 	return &clone
 }

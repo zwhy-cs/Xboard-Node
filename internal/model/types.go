@@ -1,7 +1,5 @@
 package model
 
-import "github.com/cedar2025/xboard-node/internal/config"
-
 type NodeSpec struct {
 	Protocol        string
 	ListenIP        string
@@ -15,9 +13,6 @@ type NodeSpec struct {
 	CustomOutbounds  []OutboundConfig
 	CustomRoutes     []map[string]any
 	CustomRouteRules []CustomRouteRule
-	CertConfig       *config.CertConfig
-	AutoTLS          bool
-	Domain           string
 
 	Cipher    string
 	Plugin    string
@@ -29,21 +24,6 @@ type NodeSpec struct {
 	Decryption  string
 	TLSSettings map[string]any
 
-	Host       string
-	ServerName string
-
-	Version      int
-	UpMbps       int
-	DownMbps     int
-	Obfs         string
-	ObfsPassword string
-
-	CongestionControl string
-	PaddingScheme     string
-	Transport         string
-	TrafficPattern    string
-
-	Multiplex           *MultiplexConfig
 	AcceptProxyProtocol bool
 }
 
@@ -59,22 +39,6 @@ type RouteRule struct {
 	Match       []string
 	Action      string
 	ActionValue string
-}
-
-type MultiplexConfig struct {
-	Enabled        bool
-	Protocol       string
-	MaxConnections int
-	MinStreams     int
-	MaxStreams     int
-	Padding        bool
-	Brutal         *BrutalConfig
-}
-
-type BrutalConfig struct {
-	Enabled  bool
-	UpMbps   int
-	DownMbps int
 }
 
 type UserSpec struct {

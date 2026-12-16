@@ -230,3 +230,25 @@ func TestTrafficAccumulation(t *testing.T) {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
 	}
 }
+
+func TestRestoreAliveIPs_ResetsHashForRetry(t *testing.T) {
+	tr := New()
+	aliveIPs := map[int]map[string]bool{
+		1: {"1.1.1.1": true},
+	}
+	tr.Process(map[int][2]int64{1: {100, 200}}, aliveIPs, 1)
+
+	first := tr.FlushAliveIPs()
+	if len(first[1]) != 1 || first[1][0] != "1.1.1.1" {
+		t.Fatalf("first FlushAliveIPs = %v, want user 1 -> [1.1.1.1]", first)
+	}
+
+	// Simulate failed push to panel -> restore alive IPs.
+	tr.RestoreAliveIPs(first)
+
+	// Without any snapshot change, the next FlushAliveIPs must retry rather than return nil.
+	retried := tr.FlushAliveIPs()
+	if len(retried[1]) != 1 || retried[1][0] != "1.1.1.1" {
+		t.Fatalf("retried FlushAliveIPs after RestoreAliveIPs = %v, want user 1 -> [1.1.1.1]", retried)
+	}
+}

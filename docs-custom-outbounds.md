@@ -1,55 +1,38 @@
 # Custom Outbounds
 
+> **Scope Note**:
+> - **Inbound node protocols** supported by this fork are strictly limited to **VLESS REALITY** (`vless` + `tls=2`) and **Shadowsocks** (traditional AEAD & SS-2022).
+> - **Default outbound & routing**: By default, `direct` (`freedom`) is always placed at `outbounds[0]` and routing uses Xray's official default (`domainStrategy: "AsIs"`, `rules: []`).
+> - **DNS & IPv4-only enforcement**: DNS is strictly fixed to `8.8.8.8` and `8.8.4.4` with `queryStrategy: "UseIPv4"` and cannot be overridden. Every domain-resolving outbound automatically receives `streamSettings.sockopt.domainStrategy: "ForceIPv4"`.
+
+This document describes optional panel-delivered (`custom_outbounds`) or local (`kernel.custom_outbound`) **outbound** definitions for Xray-core.
+
 ## Quick Example
 
 ```json
 {
   "custom_outbounds": [
     {
-      "tag": "warp",
-      "protocol": "wireguard",
-      "settings": {
-        "peers": [{"address": "162.159.195.1"}],
-        "private_key": "aMzA..."
-      }
-    },
-    {
-      "tag": "us-proxy",
+      "tag": "upstream-socks",
       "protocol": "socks",
-      "settings": {"servers": [{"address": "1.2.3.4", "port": 1080}]},
-      "proxy_tag": "warp"
+      "settings": {
+        "servers": [{"address": "1.2.3.4", "port": 1080}]
+      }
     }
   ]
 }
 ```
 
-## Supported Protocols
-
-| Protocol | Xray |
-|----------|------|
-| vmess | ✅ |
-| vless | ✅ |
-| trojan | ✅ |
-| shadowsocks | ✅ |
-| socks | ✅ |
-| http | ✅ |
-| wireguard | ✅ |
-| hysteria | ✅ |
-| freedom | ✅ |
-| blackhole | ✅ |
-| dns | ✅ |
-| loopback | ✅ |
-
 ## Core Fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `tag` | ✅ | Outbound tag, referenced in routes |
-| `protocol` | ✅ | Protocol type |
-| `settings` | ✅ | Protocol-specific configuration |
-| `proxy_tag` | ❌ | Chain to another outbound (references its tag) |
+| `tag` | Yes | Outbound tag referenced by routing rules (`direct` is reserved as the default first outbound) |
+| `protocol` | Yes | Xray-core outbound protocol (for example `freedom`, `blackhole`, `socks`, `http`, `vless`, `shadowsocks`, `dns`, `loopback`) |
+| `settings` | Yes | Xray-core outbound protocol settings |
+| `proxy_tag` | No | Optional chained outbound tag (mapped to `streamSettings.sockopt.dialerProxy`) |
 
-## Best Practices
+## Notes
 
-- **Prefer** `custom_outbounds`: panel-managed, structured
-- **Use** `kernel.custom_outbound` only: when native fields are needed
+- Custom outbounds are optional; if not configured, all traffic leaves through the default `direct` outbound.
+- Any `dns` or outbound IPv6 resolution settings in custom configs are ignored/overridden so IPv4-only resolution via `8.8.8.8` / `8.8.4.4` is always preserved.

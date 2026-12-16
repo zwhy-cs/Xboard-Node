@@ -6,7 +6,6 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
 )
 
@@ -51,19 +50,10 @@ func (p *MachinePanelControlPlane) Initial(
 	events chan<- Event,
 	statuses chan<- StatusChange,
 ) (Bootstrap, error) {
-	// In machine mode the orchestrator handles the shared WS handshake, but each
-	// node service still needs one initial REST snapshot so newly discovered nodes
-	// can start immediately instead of waiting for a subsequent WS full-sync.
-	hs, err := p.client.Handshake()
-	if err != nil {
-		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
-	}
-
+	// In machine mode the orchestrator handles the shared WS handshake, so each
+	// node service only needs one initial REST snapshot to start immediately
+	// instead of waiting for a subsequent WS full-sync.
 	bootstrap := Bootstrap{}
-	if hs != nil {
-		bootstrap.PushInterval = hs.Settings.PushInterval
-		bootstrap.PullInterval = hs.Settings.PullInterval
-	}
 
 	configSnapshot, err := p.client.GetConfig()
 	if err != nil {

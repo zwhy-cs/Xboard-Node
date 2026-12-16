@@ -1,5 +1,12 @@
 # Custom Routes
 
+> **Default Behavior**:
+> - **Default routing**: When no explicit route rules are configured, Xboard-Node emits Xray's official default routing configuration (`"domainStrategy": "AsIs"`, `"rules": []`), sending all traffic to the default `direct` outbound without extra built-in blocking or sniffing overhead.
+> - **Fixed DNS**: DNS is strictly locked to IPv4-only (`8.8.8.8`, `8.8.4.4`, `queryStrategy: "UseIPv4"`, outbound `ForceIPv4`) and cannot be overridden by route or custom config settings.
+> - **Inbound protocols**: Only **VLESS REALITY** and **Shadowsocks** inbound nodes are supported.
+
+This document describes optional routing overrides when panel routes or local `kernel.custom_route` rules are explicitly configured.
+
 ## Quick Example
 
 ```json
@@ -16,9 +23,9 @@
       "action": {"type": "block"}
     },
     {
-      "name": "route-warp",
+      "name": "route-socks",
       "match": {"ip_cidrs": ["1.1.1.0/24"], "ports": ["80", "443"]},
-      "action": {"type": "route", "target": "warp-out"}
+      "action": {"type": "route", "target": "upstream-socks"}
     }
   ]
 }
@@ -32,7 +39,7 @@
 | `domain_suffixes` | Suffix match | `["example.com"]` |
 | `ip_cidrs` | IP CIDR ranges | `["10.0.0.0/8"]` |
 | `ports` | Port (single or range) | `["443", "8000-9000"]` |
-| `networks` | Protocol | `["tcp"]` or `["udp"]` |
+| `networks` | Transport protocol | `["tcp"]` or `["udp"]` |
 | `source_cidrs` | Source IP CIDR | `["192.168.1.0/24"]` |
 | `source_ports` | Source port | `["1024-65535"]` |
 
@@ -40,24 +47,14 @@
 
 | Action | Description |
 |--------|-------------|
-| `{"type": "direct"}` | Direct connection, bypass proxy |
-| `{"type": "block"}` | Block connection |
-| `{"type": "route", "target": "tag"}` | Route to specified outbound (by tag) |
+| `{"type": "direct"}` | Direct connection via the default `direct` outbound |
+| `{"type": "block"}` | Drop connection via `blackhole` |
+| `{"type": "route", "target": "tag"}` | Route to a defined outbound tag |
 
 ## Application Order
 
 1. Structured `custom_route_rules` (highest priority)
-2. Raw `custom_routes`
+2. Raw `custom_routes` / local `kernel.custom_route`
 3. Panel routes
 
-## Kernel Compatibility
-
-| Feature | Xray |
-|---------|------|
-| All match conditions | ✅ |
-| direct / block / route | ✅ |
-
-## Best Practices
-
-- **Prefer** `custom_route_rules`: panel-managed, structured
-- **Use** `custom_routes` only: when native features are needed (e.g., load balancing)
+When all three lists are empty, Xray official default routing (`domainStrategy: "AsIs"`, `rules: []`) is used as-is.

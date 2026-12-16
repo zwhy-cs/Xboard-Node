@@ -150,11 +150,11 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 // ─── Node lifecycle ──────────────────────────────────────────────────────
 
-func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
+func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) bool {
 	o.mu.Lock()
 	if _, exists := o.nodes[mn.ID]; exists {
 		o.mu.Unlock()
-		return
+		return false
 	}
 
 	nodeCtx, cancel := context.WithCancel(ctx)
@@ -201,6 +201,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 				"node_id", mn.ID, "error", err)
 		}
 	}()
+	return true
 }
 
 func (o *Orchestrator) stopNode(nodeID int) {
@@ -351,8 +352,19 @@ func (o *Orchestrator) reconcileNodes(ctx context.Context, nodes []panel.Machine
 		o.stopNodes(toRemove)
 	}
 
+	added := 0
 	for _, n := range nodes {
-		o.startNode(ctx, n) // no-op if already running
+		if o.startNode(ctx, n) {
+			added++
+		}
+	}
+	if added > 0 {
+		// Proactively send a WS pong so Xboard refreshes node_ws_alive for the
+		// newly added machineNodeIds immediately instead of waiting up to 55s
+		// for the next server ping cycle.
+		if ws := o.getWS(); ws != nil && ws.IsConnected() {
+			ws.SendPong()
+		}
 	}
 }
 

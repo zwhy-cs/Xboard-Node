@@ -21,7 +21,7 @@ func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 
 func TestGetConfig_Success(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/server/UniProxy/config" {
+		if r.URL.Path != "/api/v2/server/config" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		if r.URL.Query().Get("token") != "test-token" {
@@ -101,7 +101,7 @@ func TestGetConfig_ServerError(t *testing.T) {
 
 func TestGetUsers_Success(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/server/UniProxy/user" {
+		if r.URL.Path != "/api/v2/server/user" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("ETag", `"users-etag-1"`)
@@ -278,10 +278,10 @@ func TestPushTraffic_ServerError(t *testing.T) {
 
 func TestClient_NodeTypeInQuery(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("node_type") != "vmess" {
-			t.Errorf("node_type: got %q, want vmess", r.URL.Query().Get("node_type"))
+		if r.URL.Query().Get("node_type") != "shadowsocks" {
+			t.Errorf("node_type: got %q, want shadowsocks", r.URL.Query().Get("node_type"))
 		}
-		json.NewEncoder(w).Encode(NodeConfig{Protocol: "vmess"})
+		json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks"})
 	}))
 	defer ts.Close()
 
@@ -289,58 +289,56 @@ func TestClient_NodeTypeInQuery(t *testing.T) {
 		URL:      ts.URL,
 		Token:    "tok",
 		NodeID:   1,
-		NodeType: "vmess",
+		NodeType: "shadowsocks",
 	})
 	client.GetConfig()
 }
 
-func TestStringOrArrayDecodeHook(t *testing.T) {
-	// Test case: []interface{} -> StringOrArray
-	input := map[string]interface{}{
-		"padding_scheme": []interface{}{"stop=8", "0=30-30", "1=100-400"},
-	}
+func TestClient_V2FallbackToV1On404(t *testing.T) {
+	var paths []string
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v2/server/config", "/api/v2/server/user":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v1/server/UniProxy/config":
+			json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "aes-128-gcm"})
+		case "/api/v1/server/UniProxy/user":
+			json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	defer ts.Close()
 
-	type TestConfig struct {
-		PaddingScheme StringOrArray `json:"padding_scheme"`
+	cfg, err := client.GetConfig()
+	if err != nil || cfg == nil || cfg.Protocol != "shadowsocks" {
+		t.Fatalf("GetConfig v1 fallback failed: cfg=%+v err=%v", cfg, err)
 	}
-
-	var cfg TestConfig
-	if err := decodeWeakRaw(input, &cfg); err != nil {
-		t.Fatalf("decodeWeakRaw failed: %v", err)
+	users, err := client.GetUsers()
+	if err != nil || len(users) != 1 || users[0].UUID != "u1" {
+		t.Fatalf("GetUsers after v1 fallback failed: users=%+v err=%v", users, err)
 	}
-
-	want := "stop=8\n0=30-30\n1=100-400"
-	if string(cfg.PaddingScheme) != want {
-		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
+	wantPaths := []string{
+		"/api/v2/server/config",
+		"/api/v1/server/UniProxy/config",
+		"/api/v1/server/UniProxy/user",
 	}
-}
-
-func TestStringOrArrayDecodeHook_String(t *testing.T) {
-	// Test case: string -> StringOrArray
-	input := map[string]interface{}{
-		"padding_scheme": "stop=8\n0=30-30",
+	if len(paths) != len(wantPaths) {
+		t.Fatalf("paths = %v, want %v", paths, wantPaths)
 	}
-
-	type TestConfig struct {
-		PaddingScheme StringOrArray `json:"padding_scheme"`
-	}
-
-	var cfg TestConfig
-	if err := decodeWeakRaw(input, &cfg); err != nil {
-		t.Fatalf("decodeWeakRaw failed: %v", err)
-	}
-
-	want := "stop=8\n0=30-30"
-	if string(cfg.PaddingScheme) != want {
-		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
+	for i := range wantPaths {
+		if paths[i] != wantPaths[i] {
+			t.Fatalf("paths[%d] = %q, want %q", i, paths[i], wantPaths[i])
+		}
 	}
 }
 
-func TestDecodeWeakRaw_PHPEmptyArrayForStructAndMapFields(t *testing.T) {
+func TestDecodeWeakRaw_PHPEmptyArrayAndUnknownFields(t *testing.T) {
 	rawJSON := `{
 		"protocol": "vless",
 		"server_port": 443,
-		"tls": 0,
+		"tls": 2,
 		"tls_settings": [],
 		"networkSettings": [],
 		"multiplex": [],
@@ -355,13 +353,87 @@ func TestDecodeWeakRaw_PHPEmptyArrayForStructAndMapFields(t *testing.T) {
 	if err := decodeWeakRaw(raw, &cfg); err != nil {
 		t.Fatalf("decodeWeakRaw failed on PHP empty arrays: %v", err)
 	}
-	if cfg.Protocol != "vless" || cfg.ServerPort != 443 {
+	if cfg.Protocol != "vless" || cfg.ServerPort != 443 || cfg.TLS != 2 {
 		t.Fatalf("unexpected decoded config: %+v", cfg)
 	}
-	if cfg.Multiplex != nil {
-		t.Fatalf("expected nil Multiplex for [], got %+v", cfg.Multiplex)
-	}
-	if cfg.CertConfig != nil {
-		t.Fatalf("expected nil CertConfig for [], got %+v", cfg.CertConfig)
-	}
+}
+
+func TestClient_ETagGenerationPreventsStaleOverwriteOnReset(t *testing.T) {
+	t.Run("config", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		call := 0
+		ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+			call++
+			if call == 1 {
+				close(entered)
+				<-release
+				w.Header().Set("ETag", `"stale-config-etag"`)
+				json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks", ServerPort: 8388})
+				return
+			}
+			if got := r.Header.Get("If-None-Match"); got != "" {
+				t.Errorf("second GetConfig sent stale If-None-Match %q after concurrent ResetETags", got)
+			}
+			w.Header().Set("ETag", `"fresh-config-etag"`)
+			json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks", ServerPort: 8388})
+		})
+		defer ts.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.GetConfig()
+			done <- err
+		}()
+
+		<-entered
+		client.ResetETags()
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("first GetConfig: %v", err)
+		}
+
+		if _, err := client.GetConfig(); err != nil {
+			t.Fatalf("second GetConfig: %v", err)
+		}
+	})
+
+	t.Run("users", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		call := 0
+		ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+			call++
+			if call == 1 {
+				close(entered)
+				<-release
+				w.Header().Set("ETag", `"stale-user-etag"`)
+				json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "old"}}})
+				return
+			}
+			if got := r.Header.Get("If-None-Match"); got != "" {
+				t.Errorf("second GetUsers sent stale If-None-Match %q after concurrent ResetETags", got)
+			}
+			w.Header().Set("ETag", `"fresh-user-etag"`)
+			json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "new"}}})
+		})
+		defer ts.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.GetUsers()
+			done <- err
+		}()
+
+		<-entered
+		client.ResetETags()
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("first GetUsers: %v", err)
+		}
+
+		if _, err := client.GetUsers(); err != nil {
+			t.Fatalf("second GetUsers: %v", err)
+		}
+	})
 }

@@ -37,9 +37,12 @@ type Client struct {
 	machineID  int
 	httpClient *http.Client
 
-	mu         sync.Mutex
-	configETag string
-	userETag   string
+	mu            sync.Mutex
+	configETag    string
+	configETagGen uint64
+	userETag      string
+	userETagGen   uint64
+	useLegacyV1   bool
 
 	apiSuccess atomic.Uint64
 	apiFailure atomic.Uint64
@@ -83,6 +86,7 @@ func (c *Client) ForNode(nodeID int) *Client {
 func (c *Client) ResetConfigETag() {
 	c.mu.Lock()
 	c.configETag = ""
+	c.configETagGen++
 	c.mu.Unlock()
 }
 
@@ -91,6 +95,7 @@ func (c *Client) ResetConfigETag() {
 func (c *Client) ResetUserETag() {
 	c.mu.Lock()
 	c.userETag = ""
+	c.userETagGen++
 	c.mu.Unlock()
 }
 
@@ -181,27 +186,8 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 	return c.postJSON("/api/v2/server/report", payload)
 }
 
-// normalizeCertConfigMap normalizes legacy cert_config.mode -> cert_mode in
-// decoded JSON maps before mapstructure runs (mapstructure skips UnmarshalJSON).
-func normalizeCertConfigMap(raw map[string]interface{}) {
-	if raw == nil {
-		return
-	}
-	if cc, ok := raw["cert_config"].(map[string]interface{}); ok {
-		if _, has := cc["cert_mode"]; !has {
-			if m, ok := cc["mode"]; ok {
-				cc["cert_mode"] = m
-			}
-		}
-	}
-	if cfgMap, ok := raw["config"].(map[string]interface{}); ok {
-		normalizeCertConfigMap(cfgMap)
-	}
-}
-
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
 func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
-	normalizeCertConfigMap(input)
 	config := &mapstructure.DecoderConfig{
 		Metadata:         nil,
 		Result:           output,
@@ -209,19 +195,8 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 		TagName:          "json",
 		DecodeHook: mapstructure.ComposeDecodeHookFunc(
 			func(f, t reflect.Type, v interface{}) (interface{}, error) {
-				// Handle []interface{} -> StringOrArray
-				if t == reflect.TypeOf(StringOrArray("")) && f.Kind() == reflect.Slice {
-					arr, _ := v.([]interface{})
-					var strs []string
-					for _, x := range arr {
-						if s, ok := x.(string); ok {
-							strs = append(strs, s)
-						}
-					}
-					return StringOrArray(strings.Join(strs, "\n")), nil
-				}
 				// Handle PHP empty arrays [] serialized for struct/struct-pointer fields
-				// (e.g. "multiplex": [], "cert_config": [], "base_config": []).
+				// (e.g. "base_config": []).
 				// Return a typed nil map (never untyped nil) so ComposeDecodeHookFunc
 				// does not panic calling reflect.Value.Type() on a zero Value in
 				// subsequent hooks, while mapstructure.decodePtr still treats it as nil.
@@ -261,35 +236,63 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 	return decoder.Decode(input)
 }
 
+func (c *Client) isLegacyV1() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.useLegacyV1
+}
+
 // configPath returns the API path for config fetching.
-// Machine mode uses the v2 endpoint; legacy mode uses the v1 UniProxy endpoint.
+// Both machine mode and node mode prefer the v2 endpoint; node mode falls back
+// to v1 UniProxy automatically if a legacy panel returns 404.
 func (c *Client) configPath() string {
-	if c.machineID > 0 {
-		return "/api/v2/server/config"
+	if c.machineID == 0 && c.isLegacyV1() {
+		return "/api/v1/server/UniProxy/config"
 	}
-	return "/api/v1/server/UniProxy/config"
+	return "/api/v2/server/config"
 }
 
 // userPath returns the API path for user fetching.
+// Both machine mode and node mode prefer the v2 endpoint; node mode falls back
+// to v1 UniProxy automatically if a legacy panel returns 404.
 func (c *Client) userPath() string {
-	if c.machineID > 0 {
-		return "/api/v2/server/user"
+	if c.machineID == 0 && c.isLegacyV1() {
+		return "/api/v1/server/UniProxy/user"
 	}
-	return "/api/v1/server/UniProxy/user"
+	return "/api/v2/server/user"
 }
 
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
 	c.mu.Lock()
 	etag := c.configETag
+	etagGen := c.configETagGen
+	legacyV1 := c.useLegacyV1
 	c.mu.Unlock()
 
 	resp, err := c.doRequest("GET", c.configPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
+
+	// Fall back to v1 UniProxy if a legacy panel does not serve /api/v2/server/config.
+	if resp.StatusCode == http.StatusNotFound && c.machineID == 0 && !legacyV1 {
+		drainAndClose(resp.Body)
+		c.mu.Lock()
+		c.useLegacyV1 = true
+		c.configETag = ""
+		c.configETagGen++
+		etagGen = c.configETagGen
+		c.mu.Unlock()
+		nlog.Core().Warn("v2 config endpoint returned 404, falling back to v1 UniProxy", "node_id", c.nodeID)
+		resp, err = c.doRequest("GET", c.configPath(), nil, "")
+		if err != nil {
+			return nil, fmt.Errorf("get config v1 fallback: %w", err)
+		}
+	}
+
 	// If the panel changed the node's protocol type while legacy node_type was
-	// pinned locally, v1 UniProxy returns 4xx/500 ("Server does not exist").
+	// pinned locally, UniProxy may return 4xx/500 ("Server does not exist").
 	// Retry once without node_type so hot protocol changes recover automatically.
 	c.mu.Lock()
 	oldNodeType := c.nodeType
@@ -297,6 +300,8 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	if shouldRetry {
 		c.nodeType = ""
 		c.configETag = ""
+		c.configETagGen++
+		etagGen = c.configETagGen
 	}
 	c.mu.Unlock()
 	if shouldRetry {
@@ -336,7 +341,9 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 
 	if newETag := resp.Header.Get("ETag"); newETag != "" {
 		c.mu.Lock()
-		c.configETag = newETag
+		if c.configETagGen == etagGen {
+			c.configETag = newETag
+		}
 		c.mu.Unlock()
 	}
 	return &cfg, nil
@@ -346,11 +353,49 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 func (c *Client) GetUsers() ([]User, error) {
 	c.mu.Lock()
 	etag := c.userETag
+	etagGen := c.userETagGen
+	legacyV1 := c.useLegacyV1
 	c.mu.Unlock()
 
 	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
+	}
+
+	// Fall back to v1 UniProxy if a legacy panel does not serve /api/v2/server/user.
+	if resp.StatusCode == http.StatusNotFound && c.machineID == 0 && !legacyV1 {
+		drainAndClose(resp.Body)
+		c.mu.Lock()
+		c.useLegacyV1 = true
+		c.userETag = ""
+		c.userETagGen++
+		etagGen = c.userETagGen
+		c.mu.Unlock()
+		nlog.Core().Warn("v2 user endpoint returned 404, falling back to v1 UniProxy", "node_id", c.nodeID)
+		resp, err = c.doRequest("GET", c.userPath(), nil, "")
+		if err != nil {
+			return nil, fmt.Errorf("get users v1 fallback: %w", err)
+		}
+	}
+
+	c.mu.Lock()
+	oldNodeType := c.nodeType
+	shouldRetry := resp.StatusCode >= 400 && c.machineID == 0 && oldNodeType != ""
+	if shouldRetry {
+		c.nodeType = ""
+		c.userETag = ""
+		c.userETagGen++
+		etagGen = c.userETagGen
+	}
+	c.mu.Unlock()
+	if shouldRetry {
+		drainAndClose(resp.Body)
+		nlog.Core().Warn("get users failed with pinned node_type, retrying without node_type",
+			"node_id", c.nodeID, "old_node_type", oldNodeType, "status", resp.StatusCode)
+		resp, err = c.doRequest("GET", c.userPath(), nil, "")
+		if err != nil {
+			return nil, fmt.Errorf("get users retry: %w", err)
+		}
 	}
 	defer drainAndClose(resp.Body)
 
@@ -369,7 +414,9 @@ func (c *Client) GetUsers() ([]User, error) {
 
 	if newETag := resp.Header.Get("ETag"); newETag != "" {
 		c.mu.Lock()
-		c.userETag = newETag
+		if c.userETagGen == etagGen {
+			c.userETag = newETag
+		}
 		c.mu.Unlock()
 	}
 	return usersResp.Users, nil
@@ -414,7 +461,9 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 func (c *Client) ResetETags() {
 	c.mu.Lock()
 	c.configETag = ""
+	c.configETagGen++
 	c.userETag = ""
+	c.userETagGen++
 	c.mu.Unlock()
 }
 

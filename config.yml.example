@@ -1,17 +1,36 @@
-# Xboard Node Configuration
-# Top-level settings are inherited by all instances. Instance overrides take precedence.
+# Xboard-Node Configuration (Debian 12 / Xray-core / REALITY & Shadowsocks)
+# Top-level settings are inherited by all instances; instance overrides take precedence.
+# Note: `log` configures process-wide application logging (set at top level).
 
-# ── Single node (simplest) ──
+# ── Node mode (single node) ──
 # panel:
 #   url: "https://panel.example.com"
 #   token: "your-api-key"
 #   node_id: 1
+# kernel:
+#   type: "xray"
+#   log_level: "info"
+# log:
+#   level: "info"
+
+# ── Machine mode (recommended for managing multiple nodes on one server) ──
+# panel:
+#   url: "https://panel.example.com"
+# machine:
+#   machine_id: 1
+#   token: "your-machine-token"
+# kernel:
+#   type: "xray"
+#   log_level: "info"
+# log:
+#   level: "info"
 
 # ── Multiple instances ──
 # kernel:
 #   type: "xray"
+#   log_level: "info"
 # log:
-#   level: "info"
+#   level: "info"        # process-wide global log level
 # instances:
 #   - panel:
 #       url: "https://panel.example.com"
@@ -22,5 +41,5 @@
 #     machine:
 #       machine_id: 2
 #       token: "machine-token-2"
-#     log:
-#       level: "debug"   # override for this instance only
+#     kernel:
+#       log_level: "warn"  # optional per-instance xray log level override

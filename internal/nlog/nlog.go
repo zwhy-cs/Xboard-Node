@@ -26,7 +26,7 @@ const (
 // NodeLog provides structured logging with node context.
 // Format: LEVEL [protocol:port] message
 type NodeLog struct {
-	prefix string // e.g., "shadowsocks:10005" or "trojan:10033"
+	prefix string // e.g., "shadowsocks:10005" or "vless:443"
 }
 
 // Global logger state
@@ -124,24 +124,8 @@ func normalizeProto(p string) string {
 	switch strings.ToLower(p) {
 	case "shadowsocks", "ss":
 		return "shadowsocks"
-	case "vmess":
-		return "vmess"
 	case "vless":
 		return "vless"
-	case "trojan":
-		return "trojan"
-	case "hysteria2", "hysteria":
-		return "hysteria2"
-	case "tuic":
-		return "tuic"
-	case "anytls":
-		return "anytls"
-	case "naive":
-		return "naive"
-	case "http":
-		return "http"
-	case "socks":
-		return "socks"
 	default:
 		return p
 	}
@@ -169,7 +153,6 @@ func (nl *NodeLog) Error(msg string, args ...any) {
 // Format: HH:MM:SS.mmm LEVEL [prefix] message [key=value ...]
 func logWithColor(level slog.Level, prefix, msg string, args ...any) {
 	logMu.RLock()
-	out := logWriter
 	min := logMin
 	color := logColor
 	logMu.RUnlock()
@@ -195,36 +178,40 @@ func logWithColor(level slog.Level, prefix, msg string, args ...any) {
 		levelStr = "?????"
 	}
 
+	var line string
 	if !color {
-		fmt.Fprintf(out, "%s %s [%s] %s\n", now, strings.TrimSpace(levelStr), prefix, fullMsg)
-		return
+		line = fmt.Sprintf("%s %s [%s] %s\n", now, strings.TrimSpace(levelStr), prefix, fullMsg)
+	} else {
+		var levelColor string
+		switch level {
+		case slog.LevelDebug:
+			levelColor = ColorGreen
+		case slog.LevelInfo:
+			levelColor = ColorWhite
+		case slog.LevelWarn:
+			levelColor = ColorYellow
+		case slog.LevelError:
+			levelColor = ColorRed
+		default:
+			levelColor = ColorWhite
+		}
+
+		prefixColor := ColorCyan
+		if prefix == "core" {
+			prefixColor = ColorBlue
+		}
+
+		line = fmt.Sprintf("%s%s%s %s%s%s %s[%s]%s %s\n",
+			ColorGray, now, ColorReset,
+			levelColor, levelStr, ColorReset,
+			prefixColor, prefix, ColorReset,
+			fullMsg,
+		)
 	}
 
-	var levelColor string
-	switch level {
-	case slog.LevelDebug:
-		levelColor = ColorGreen
-	case slog.LevelInfo:
-		levelColor = ColorWhite
-	case slog.LevelWarn:
-		levelColor = ColorYellow
-	case slog.LevelError:
-		levelColor = ColorRed
-	default:
-		levelColor = ColorWhite
-	}
-
-	prefixColor := ColorCyan
-	if prefix == "core" {
-		prefixColor = ColorBlue
-	}
-
-	fmt.Fprintf(out, "%s%s%s %s%s%s %s[%s]%s %s\n",
-		ColorGray, now, ColorReset,
-		levelColor, levelStr, ColorReset,
-		prefixColor, prefix, ColorReset,
-		fullMsg,
-	)
+	logMu.RLock()
+	_, _ = io.WriteString(logWriter, line)
+	logMu.RUnlock()
 }
 
 // ─── Startup Summary ────────────────────────────────────────────────────────

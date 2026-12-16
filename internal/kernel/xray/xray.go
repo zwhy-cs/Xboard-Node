@@ -58,7 +58,6 @@ type Xray struct {
 	limitDispatcher *LimitDispatcher
 	users           []model.UserSpec
 	nodeConfig      *model.NodeSpec
-	tls             kernel.TLSCert
 	protocol        string
 	inboundTag      string
 	lastKernelHash  string
@@ -71,7 +70,7 @@ type Xray struct {
 
 	// Optional test hooks (nil in production).
 	userManagerOverride xrayProxy.UserManager
-	rebuildFn           func(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error
+	rebuildFn           func(*model.NodeSpec, []model.UserSpec) error
 }
 
 func New(cfg config.KernelConfig) *Xray {
@@ -111,7 +110,7 @@ func (x *Xray) Protocols() []string {
 // SO_REUSEPORT never routes fresh connections to stale config and UDP/QUIC
 // binds never collide with "address already in use". If starting the new
 // instance fails after stopping the old one, Start attempts to roll back.
-func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	// ── Phase 1: Build and validate config (no shared state) ────────────
 	x.ensureGeoData(nodeConfig)
 
@@ -120,20 +119,21 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		effectiveCfg.LogLevel = nodeConfig.KernelLogLevel
 	}
 
-	data, err := marshalConfig(effectiveCfg, nodeConfig, users, tls)
+	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
 	if err != nil {
 		return err
 	}
 
-	pbConfig, err := serial.LoadJSONConfig(bytes.NewReader(data))
+	pbConfig, err := loadJSONConfigWithAssetDir(data, x.cfg.GeoDataDir)
 	if err != nil {
 		return fmt.Errorf("parse xray config: %w", err)
 	}
 
 	// ── Phase 2: Create new instance (global lock for LD capture) ───────
 	xrayCreationMu.Lock()
+	globalLimitDispatcher.Store(nil)
 	inst, err := xrayCore.New(pbConfig)
-	ld := globalLimitDispatcher.Load()
+	ld := globalLimitDispatcher.Swap(nil)
 	xrayCreationMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
@@ -145,18 +145,29 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	old := x.instance
 	oldLD := x.limitDispatcher
 	oldConfig := x.nodeConfig
-	oldUsers := x.users
-	oldTLS := x.tls
+	oldUsers := append([]model.UserSpec(nil), x.users...)
 	fn := x.speedLimitFunc
 	samePortOrProto := old != nil && oldConfig != nil &&
 		(oldConfig.ServerPort == nodeConfig.ServerPort || oldConfig.Protocol != nodeConfig.Protocol)
+	if samePortOrProto && old != nil {
+		// Harvest unread stats from the old instance before closing it so
+		// hot-reload never loses traffic accumulated since the last tick.
+		x.harvestStatsLocked(old, oldUsers)
+	}
 	x.mu.Unlock()
+
+	// Pre-populate dispatcher policy and rate limiter callback BEFORE starting
+	// the new listener so the very first accepted connection is gated properly.
+	applyDispatcherConfig(ld, nodeConfig.Protocol, nodeConfig, users, fn)
 
 	if samePortOrProto {
 		// Release the old listener synchronously so the new config takes
 		// effect immediately on the same port without SO_REUSEPORT split-brain
 		// or UDP/QUIC port conflicts.
 		closeOldImmediate(old, oldLD)
+		x.mu.Lock()
+		x.harvestStatsLocked(old, oldUsers)
+		x.mu.Unlock()
 		old = nil
 		oldLD = nil
 	}
@@ -166,7 +177,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		inst.Close()
 		if samePortOrProto && oldConfig != nil {
 			nlog.Core().Warn("xray: new instance failed to start after releasing port, attempting rollback", "error", err)
-			if rbErr := x.rollbackStart(oldConfig, oldUsers, oldTLS); rbErr != nil {
+			if rbErr := x.rollbackStart(oldConfig, oldUsers); rbErr != nil {
 				nlog.Core().Error("xray: rollback failed", "error", rbErr)
 				x.mu.Lock()
 				x.instance = nil
@@ -180,15 +191,20 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 
 	// ── Phase 4: Swap old → new (brief kernel lock) ─────────────────────
 	x.mu.Lock()
+	if old != nil {
+		x.harvestStatsLocked(old, oldUsers)
+	}
 	x.instance = inst
 	x.limitDispatcher = ld
-	x.users = users
+	x.users = append([]model.UserSpec(nil), users...)
 	x.nodeConfig = nodeConfig
-	x.tls = tls
 	x.protocol = nodeConfig.Protocol
 	x.inboundTag = nodeConfig.Protocol + "-in"
-	x.cumTraffic = make(map[int][2]int64)
+	if x.cumTraffic == nil {
+		x.cumTraffic = make(map[int][2]int64)
+	}
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
+	latestFn := x.speedLimitFunc
 	x.running.Store(true)
 	x.mu.Unlock()
 
@@ -197,12 +213,14 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// collisions on rapid back-and-forth port edits.
 	if !samePortOrProto && old != nil {
 		closeOldImmediate(old, oldLD)
+		x.mu.Lock()
+		x.harvestStatsLocked(old, oldUsers)
+		x.mu.Unlock()
 	}
 
-	if ld != nil && fn != nil {
-		ld.SetSpeedLimitFunc(fn)
+	if ld != nil && latestFn != nil {
+		ld.SetSpeedLimitFunc(latestFn)
 	}
-	x.updateDispatcherLimits(users)
 
 	nlog.Core().Info("xray started",
 		"users", len(users),
@@ -212,64 +230,67 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	return nil
 }
 
-func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	effectiveCfg := x.cfg
 	if nodeConfig != nil && nodeConfig.KernelLogLevel != "" {
 		effectiveCfg.LogLevel = nodeConfig.KernelLogLevel
 	}
-	data, err := marshalConfig(effectiveCfg, nodeConfig, users, tls)
+	data, err := marshalConfig(effectiveCfg, nodeConfig, users)
 	if err != nil {
 		return err
 	}
-	pbConfig, err := serial.LoadJSONConfig(bytes.NewReader(data))
+	pbConfig, err := loadJSONConfigWithAssetDir(data, x.cfg.GeoDataDir)
 	if err != nil {
 		return err
 	}
 	xrayCreationMu.Lock()
+	globalLimitDispatcher.Store(nil)
 	inst, err := xrayCore.New(pbConfig)
-	ld := globalLimitDispatcher.Load()
+	ld := globalLimitDispatcher.Swap(nil)
 	xrayCreationMu.Unlock()
 	if err != nil {
 		return err
 	}
+	x.mu.Lock()
+	fn := x.speedLimitFunc
+	x.mu.Unlock()
+	applyDispatcherConfig(ld, nodeConfig.Protocol, nodeConfig, users, fn)
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
 		return err
 	}
 	x.mu.Lock()
-	fn := x.speedLimitFunc
+	latestFn := x.speedLimitFunc
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.running.Store(true)
 	x.mu.Unlock()
-	if ld != nil && fn != nil {
-		ld.SetSpeedLimitFunc(fn)
+	if ld != nil && latestFn != nil {
+		ld.SetSpeedLimitFunc(latestFn)
 	}
-	x.updateDispatcherLimits(users)
 	return nil
 }
 
 // Reload updates dispatcher limits and handles configuration changes.
 // Since Xray does not support granular inbound reconstruction without an
-// instance restart for most transport/TLS settings, it triggers a full restart
-// if any kernel-affecting fields (hash mismatch) have changed.
-func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-
+// instance restart for most transport/REALITY settings, it triggers a full
+// restart if any kernel-affecting fields (hash mismatch) have changed.
+func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	same := x.lastKernelHash == newHash
 	if same {
-		x.users = users
+		x.users = append([]model.UserSpec(nil), users...)
 		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
 	x.mu.Unlock()
 
 	nlog.Core().Info("xray: configuration changed, performing full restart")
-	return x.Start(nodeConfig, users, tls)
+	return x.Start(nodeConfig, users)
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
@@ -279,6 +300,10 @@ func (x *Xray) Stop() {
 	x.mu.Lock()
 	inst := x.instance
 	ld := x.limitDispatcher
+	users := append([]model.UserSpec(nil), x.users...)
+	if inst != nil {
+		x.harvestStatsLocked(inst, users)
+	}
 	x.instance = nil
 	x.limitDispatcher = nil
 	x.mu.Unlock()
@@ -287,13 +312,14 @@ func (x *Xray) Stop() {
 		drainConns(ld, drainTimeout)
 	}
 	closeOldImmediate(inst, ld)
+	if inst != nil {
+		x.mu.Lock()
+		x.harvestStatsLocked(inst, users)
+		x.mu.Unlock()
+	}
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
-
-func tlsEqual(a, b kernel.TLSCert) bool {
-	return bytes.Equal(a.CertPEM, b.CertPEM) && bytes.Equal(a.KeyPEM, b.KeyPEM)
-}
 
 // ─── Observability ──────────────────────────────────────────────────────────
 
@@ -426,10 +452,10 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	um, err := x.getUserManager()
 	if err != nil {
 		// Protocol doesn't support UserManager → full restart
-		nc, t := x.nodeConfig, x.tls
+		nc := x.nodeConfig
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.rebuild(nc, merged, t); err != nil {
+		if err := x.rebuild(nc, merged); err != nil {
 			return 0, err
 		}
 		return len(toAdd), nil
@@ -437,7 +463,6 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 
 	proto := x.protocol
 	nc := x.nodeConfig
-	t := x.tls
 	x.mu.Unlock()
 
 	// Pre-build all new accounts before mutating UserManager or dispatcher
@@ -491,7 +516,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	}
 
 	if needsRebuild {
-		if err := x.rebuild(nc, merged, t); err != nil {
+		if err := x.rebuild(nc, merged); err != nil {
 			return 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
 		}
 		return len(toAdd), nil
@@ -536,26 +561,31 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 
 	if len(kept) == 0 {
+		inst := x.instance
+		x.harvestStatsLocked(inst, removedSpecs)
 		x.users = nil
+		x.lastKernelHash = ""
 		x.mu.Unlock()
 		x.updateDispatcherLimits(nil)
 		x.closeUsersInDispatcher(removedSpecs)
 		x.Stop()
+		x.mu.Lock()
+		x.harvestStatsLocked(inst, removedSpecs)
+		x.mu.Unlock()
 		return removed, nil
 	}
 
 	um, err := x.getUserManager()
 	if err != nil {
-		nc, t := x.nodeConfig, x.tls
+		nc := x.nodeConfig
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: RemoveUsers fallback to restart", "reason", err)
-		if err := x.rebuild(nc, kept, t); err != nil {
+		if err := x.rebuild(nc, kept); err != nil {
 			return 0, err
 		}
 		return removed, nil
 	}
 	nc := x.nodeConfig
-	t := x.tls
 	x.mu.Unlock()
 
 	ctx := context.Background()
@@ -578,18 +608,22 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 
 	if needsRebuild {
-		if err := x.rebuild(nc, kept, t); err != nil {
+		if err := x.rebuild(nc, kept); err != nil {
 			return 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
 		}
 		return removed, nil
 	}
 
 	x.mu.Lock()
+	x.harvestStatsLocked(x.instance, removedSpecs)
 	x.users = kept
 	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, kept)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(kept)
 	x.closeUsersInDispatcher(removedSpecs)
+	x.mu.Lock()
+	x.harvestStatsLocked(x.instance, removedSpecs)
+	x.mu.Unlock()
 
 	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
 	return actualRemoved, nil
@@ -606,12 +640,18 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		return 0, 0, fmt.Errorf("not running")
 	}
 	if len(users) == 0 {
+		inst := x.instance
 		oldUsers := append([]model.UserSpec(nil), x.users...)
+		x.harvestStatsLocked(inst, oldUsers)
 		x.users = nil
+		x.lastKernelHash = ""
 		x.mu.Unlock()
 		x.updateDispatcherLimits(nil)
 		x.closeUsersInDispatcher(oldUsers)
 		x.Stop()
+		x.mu.Lock()
+		x.harvestStatsLocked(inst, oldUsers)
+		x.mu.Unlock()
 		return 0, len(oldUsers), nil
 	}
 	toAdd, toRemove := kernel.UserDiff(x.users, users)
@@ -629,10 +669,10 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 	um, umErr := x.getUserManager()
 	if umErr != nil {
 		// Protocol doesn't support UserManager → full restart
-		nc, t := x.nodeConfig, x.tls
+		nc := x.nodeConfig
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: UpdateUsers fallback to restart", "reason", umErr)
-		if err = x.rebuild(nc, users, t); err != nil {
+		if err = x.rebuild(nc, users); err != nil {
 			return 0, 0, err
 		}
 		return
@@ -640,7 +680,6 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	proto := x.protocol
 	nc := x.nodeConfig
-	t := x.tls
 	x.mu.Unlock()
 
 	// Pre-build all added/rotated accounts before mutating UserManager or dispatcher
@@ -691,14 +730,15 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 	}
 
 	if needsRebuild {
-		if err = x.rebuild(nc, users, t); err != nil {
+		if err = x.rebuild(nc, users); err != nil {
 			return 0, 0, fmt.Errorf("rebuild xray after %v: %w", rebuildReason, err)
 		}
 		return added, removed, nil
 	}
 
 	x.mu.Lock()
-	x.users = users
+	x.harvestStatsLocked(x.instance, toRemove)
+	x.users = append([]model.UserSpec(nil), users...)
 	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, users)
 	x.mu.Unlock()
 
@@ -710,11 +750,11 @@ var _ kernel.Kernel = (*Xray)(nil)
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
-func (x *Xray) rebuild(nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+func (x *Xray) rebuild(nc *model.NodeSpec, users []model.UserSpec) error {
 	if x.rebuildFn != nil {
-		return x.rebuildFn(nc, users, tls)
+		return x.rebuildFn(nc, users)
 	}
-	return x.Start(nc, users, tls)
+	return x.Start(nc, users)
 }
 
 func isUserNotFoundErr(err error) bool {
@@ -777,8 +817,8 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			ID:         protocol.NewID(id),
 			Encryption: "none",
 		}
-		if nc != nil && nc.Flow != "" {
-			account.Flow = nc.Flow
+		if flow := effectiveVLESSFlow(nc); flow != "" {
+			account.Flow = flow
 		}
 		mu.Account = account
 
@@ -838,6 +878,9 @@ func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
 // ensureGeoData downloads geo databases when routes or custom route rules
 // reference geoip/geosite.
 func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
+	if nc == nil {
+		return
+	}
 	needIP := kernel.NeedsGeoIP(nc.Routes) || kernel.NeedsGeoIPRules(nc.CustomRouteRules)
 	needSite := kernel.NeedsGeoSite(nc.Routes) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules)
 	if !needIP && !needSite {
@@ -847,12 +890,23 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
-	os.Setenv("XRAY_LOCATION_ASSET", dir)
+}
+
+// loadJSONConfigWithAssetDir serializes setting XRAY_LOCATION_ASSET around
+// serial.LoadJSONConfig so concurrent multi-node/machine startups never race
+// on process-global environment state while loading geoip/geosite assets.
+func loadJSONConfigWithAssetDir(data []byte, assetDir string) (*xrayCore.Config, error) {
+	xrayAssetEnvMu.Lock()
+	defer xrayAssetEnvMu.Unlock()
+	if assetDir != "" && os.Getenv("XRAY_LOCATION_ASSET") != assetDir {
+		_ = os.Setenv("XRAY_LOCATION_ASSET", assetDir)
+	}
+	return serial.LoadJSONConfig(bytes.NewReader(data))
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
-func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, error) {
-	cfgMap, err := buildConfigValidated(cfg, nc, users, tls)
+func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) ([]byte, error) {
+	cfgMap, err := buildConfigValidated(cfg, nc, users)
 	if err != nil {
 		return nil, err
 	}
@@ -910,22 +964,25 @@ func statsKeyForUser(_ string, u model.UserSpec) string {
 	return userEmail(u.ID)
 }
 
-// aggregateStats reads xray's built-in stats counters and returns per-user
-// cumulative traffic. Must be called with x.mu held.
-func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
+// harvestStatsLocked drains unread per-user counters from inst into x.cumTraffic.
+// Must be called with x.mu held.
+func (x *Xray) harvestStatsLocked(inst *xrayCore.Instance, users []model.UserSpec) {
+	if inst == nil {
+		return
+	}
+	sm := inst.GetFeature(stats.ManagerType())
 	if sm == nil {
-		return nil, nil
+		return
 	}
 	mgr, ok := sm.(stats.Manager)
 	if !ok {
-		return nil, nil
+		return
 	}
-
-	traffic := make(map[int][2]int64)
-	for _, u := range x.users {
+	if x.cumTraffic == nil {
+		x.cumTraffic = make(map[int][2]int64)
+	}
+	for _, u := range users {
 		key := statsKeyForUser(x.protocol, u)
-
 		var dUp, dDown int64
 		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>uplink", key)); c != nil {
 			dUp = c.Set(0)
@@ -933,16 +990,29 @@ func (x *Xray) aggregateStats() (map[int][2]int64, error) {
 		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>downlink", key)); c != nil {
 			dDown = c.Set(0)
 		}
-
 		if dUp > 0 || dDown > 0 {
 			cum := x.cumTraffic[u.ID]
 			cum[0] += dUp
 			cum[1] += dDown
 			x.cumTraffic[u.ID] = cum
 		}
+	}
+}
 
-		if cum := x.cumTraffic[u.ID]; cum[0] > 0 || cum[1] > 0 {
-			traffic[u.ID] = cum
+// aggregateStats reads xray's built-in stats counters and returns per-user
+// cumulative traffic (including counters preserved across hot-reloads).
+// Must be called with x.mu held.
+func (x *Xray) aggregateStats() (map[int][2]int64, error) {
+	if x.instance != nil {
+		x.harvestStatsLocked(x.instance, x.users)
+	}
+	if len(x.cumTraffic) == 0 {
+		return nil, nil
+	}
+	traffic := make(map[int][2]int64, len(x.cumTraffic))
+	for uid, cum := range x.cumTraffic {
+		if cum[0] > 0 || cum[1] > 0 {
+			traffic[uid] = cum
 		}
 	}
 	return traffic, nil
@@ -956,13 +1026,23 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 	proto := x.protocol
 	nc := x.nodeConfig
 	x.mu.Unlock()
+	applyDispatcherConfig(ld, proto, nc, users, nil)
+}
+
+func applyDispatcherConfig(ld *LimitDispatcher, proto string, nc *model.NodeSpec, users []model.UserSpec, speedLimitFn func(string) *rate.Limiter) {
 	if ld == nil {
 		return
+	}
+	if speedLimitFn != nil {
+		ld.SetSpeedLimitFunc(speedLimitFn)
 	}
 
 	emailToUID := make(map[string]int, len(users)*2)
 	emailToUUID := make(map[string]string, len(users)*2)
-	validAccounts := make(map[string]protocol.Account, len(users))
+	var validAccounts map[string]protocol.Account
+	if proto != "" {
+		validAccounts = make(map[string]protocol.Account, len(users))
+	}
 	deviceLimits := make(map[string]int)
 	speedLimits := make(map[string]int)
 
@@ -981,9 +1061,15 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 			speedLimits[u.UUID] = u.SpeedLimit
 		}
 		if proto != "" {
-			if mu, err := toMemoryUser(proto, nc, u); err == nil && mu.Account != nil {
-				validAccounts[email] = mu.Account
+			mu, err := toMemoryUser(proto, nc, u)
+			if err != nil || mu == nil || mu.Account == nil {
+				// Fail-closed: omit from validAccounts so verifyActiveUser rejects
+				// any session for this user rather than letting it bypass verification.
+				nlog.Core().Error("xray: failed to build user credentials for dispatcher verification, rejecting user",
+					"user", u.ID, "protocol", proto, "error", err)
+				continue
 			}
+			validAccounts[email] = mu.Account
 		}
 	}
 
@@ -994,3 +1080,6 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 // so concurrent multi-node startups cannot cross-assign each other's
 // LimitDispatcher.
 var xrayCreationMu sync.Mutex
+
+// xrayAssetEnvMu serialises XRAY_LOCATION_ASSET updates around serial.LoadJSONConfig.
+var xrayAssetEnvMu sync.Mutex

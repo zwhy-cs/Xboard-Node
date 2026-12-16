@@ -25,26 +25,29 @@ func fixedDNSConfig() M {
 	}
 }
 
-// enforceFreedomIPv4 ensures every freedom outbound uses
-// streamSettings.sockopt.domainStrategy = "ForceIPv4" (the upstream xray-core
-// v26.11+ canonical setting, which also drives freedom's FullCone UDP
-// PacketWriter via resolveStrategy) and strips deprecated settings-level
-// domainStrategy/targetStrategy so all direct TCP/UDP traffic strictly
-// resolves IPv4 through the fixed Xray DNS (8.8.8.8, 8.8.4.4).
-func enforceFreedomIPv4(outbounds []M) {
+// enforceOutboundsIPv4 ensures every domain-resolving outbound (all protocols
+// except blackhole, dns, and loopback) sets streamSettings.sockopt.domainStrategy
+// = "ForceIPv4" (the upstream xray-core v26.11+ canonical setting, which also
+// drives freedom's FullCone UDP PacketWriter via resolveStrategy) and strips
+// deprecated freedom settings-level domainStrategy/targetStrategy so all
+// outbound traffic strictly resolves IPv4 through the fixed Xray DNS
+// (8.8.8.8, 8.8.4.4).
+func enforceOutboundsIPv4(outbounds []M) {
 	for _, ob := range outbounds {
-		proto, _ := ob["protocol"].(string)
-		if !strings.EqualFold(strings.TrimSpace(proto), "freedom") {
+		proto := strings.ToLower(strings.TrimSpace(fmt.Sprint(ob["protocol"])))
+		switch proto {
+		case "", "blackhole", "dns", "loopback":
 			continue
-		}
-		if settings, ok := ob["settings"].(M); ok && settings != nil {
-			delete(settings, "domainStrategy")
-			delete(settings, "targetStrategy")
-			if len(settings) == 0 {
-				delete(ob, "settings")
+		case "freedom":
+			if settings, ok := ob["settings"].(M); ok && settings != nil {
+				delete(settings, "domainStrategy")
+				delete(settings, "targetStrategy")
+				if len(settings) == 0 {
+					delete(ob, "settings")
+				}
 			}
+			delete(ob, "targetStrategy")
 		}
-		delete(ob, "targetStrategy")
 
 		ss, ok := ob["streamSettings"].(M)
 		if !ok || ss == nil {
@@ -60,42 +63,70 @@ func enforceFreedomIPv4(outbounds []M) {
 	}
 }
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	cfg, _ := buildConfigValidated(kcfg, nc, users, tc)
+// ensureDirectOutboundFirst guarantees that the "direct" outbound is always
+// positioned at outbounds[0], so Xray's official default routing
+// (domainStrategy: "AsIs", rules: []) always routes unmatched traffic to
+// "direct" even when custom outbounds also define a "direct" entry.
+func ensureDirectOutboundFirst(outbounds []M) []M {
+	directIdx := -1
+	for i, ob := range outbounds {
+		if tag, _ := ob["tag"].(string); strings.EqualFold(strings.TrimSpace(tag), "direct") {
+			directIdx = i
+			break
+		}
+	}
+	if directIdx == 0 {
+		return outbounds
+	}
+	if directIdx > 0 {
+		direct := outbounds[directIdx]
+		reordered := make([]M, 0, len(outbounds))
+		reordered = append(reordered, direct)
+		reordered = append(reordered, outbounds[:directIdx]...)
+		reordered = append(reordered, outbounds[directIdx+1:]...)
+		return reordered
+	}
+	return append([]M{{
+		"protocol": "freedom",
+		"tag":      "direct",
+		"streamSettings": M{
+			"sockopt": M{
+				"domainStrategy": "ForceIPv4",
+			},
+		},
+	}}, outbounds...)
+}
+
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) M {
+	cfg, _ := buildConfigValidated(kcfg, nc, users)
 	return cfg
 }
 
-func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, error) {
+func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	var outbounds []M
 	tags := make(map[string]bool)
 
 	// Panel-defined custom outbounds (structured, converted to Xray native)
 	for _, co := range nc.CustomOutbounds {
 		outbounds = append(outbounds, outboundConfigToXray(co))
-		tags[strings.ToLower(co.Tag)] = true
+		tags[strings.ToLower(strings.TrimSpace(co.Tag))] = true
 	}
 
-	// Static outbounds from local config file
+	// Static outbounds from local config file (deep-cloned so shared multi-node/machine
+	// KernelConfig maps are never mutated in-place by enforceOutboundsIPv4).
 	for _, co := range kcfg.CustomOutbound {
-		tag, _ := co["tag"].(string)
+		cloned := deepCloneMap(co)
+		tag, _ := cloned["tag"].(string)
 		if tag != "" {
-			tags[strings.ToLower(tag)] = true
+			tags[strings.ToLower(strings.TrimSpace(tag))] = true
 		}
-		outbounds = append(outbounds, M(co))
+		outbounds = append(outbounds, cloned)
 	}
 
-	// Add default outbounds only if not already defined (Panel priority)
-	if !tags["direct"] {
-		outbounds = append([]M{{
-			"protocol": "freedom",
-			"tag":      "direct",
-			"streamSettings": M{
-				"sockopt": M{
-					"domainStrategy": "ForceIPv4",
-				},
-			},
-		}}, outbounds...)
-	}
+	// Ensure "direct" always exists and sits at outbounds[0] (default fallback).
+	outbounds = ensureDirectOutboundFirst(outbounds)
+	tags["direct"] = true
+
 	if !tags["block"] {
 		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
 	}
@@ -107,7 +138,7 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 		outbounds = append(outbounds, M{"protocol": "dns", "tag": "dns-out"})
 	}
 
-	enforceFreedomIPv4(outbounds)
+	enforceOutboundsIPv4(outbounds)
 
 	cfg := M{
 		"log": M{
@@ -135,7 +166,7 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 		"routing":   routingCfg,
 	}
 
-	inbound, inboundErr := buildInbound(nc, users, tc)
+	inbound, inboundErr := buildInbound(nc, users)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
 	} else {
@@ -159,10 +190,13 @@ func buildConfigValidated(kcfg config.KernelConfig, nc *model.NodeSpec, users []
 		}
 	}
 
-	// Re-enforce fixed DNS and IPv4-only freedom strategy after any custom merge.
+	// Re-enforce fixed DNS, direct-first ordering, and IPv4-only outbound strategy
+	// after any custom merge.
 	cfg["dns"] = fixedDNSConfig()
 	if obs, ok := cfg["outbounds"].([]M); ok {
-		enforceFreedomIPv4(obs)
+		obs = ensureDirectOutboundFirst(obs)
+		enforceOutboundsIPv4(obs)
+		cfg["outbounds"] = obs
 	}
 	return cfg, inboundErr
 }
@@ -205,7 +239,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		"tag":      oc.Tag,
 	}
 	if len(oc.Settings) > 0 {
-		m["settings"] = oc.Settings
+		m["settings"] = deepCloneMap(oc.Settings)
 	}
 	if oc.ProxyTag != "" {
 		m["streamSettings"] = M{
@@ -246,10 +280,15 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		nlog.Core().Warn("custom xray config dns block ignored: DNS is fixed to IPv4-only (8.8.8.8, 8.8.4.4)")
 	}
 
-	// outbounds — append custom entries
+	// outbounds — append deep-cloned custom entries
 	if v, ok := custom["outbounds"]; ok {
 		if existing, ok := cfg["outbounds"].([]M); ok {
-			cfg["outbounds"] = kernel.MergeAppendList(existing, v)
+			merged := kernel.MergeAppendList(nil, v)
+			cloned := make([]M, 0, len(merged))
+			for _, item := range merged {
+				cloned = append(cloned, deepCloneMap(item))
+			}
+			cfg["outbounds"] = append(existing, cloned...)
 		}
 	}
 
@@ -312,7 +351,7 @@ func xrayLogLevel(level string) string {
 	}
 }
 
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, _ kernel.TLSCert) (M, error) {
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	if nc == nil {
 		return nil, fmt.Errorf("xray: node config is nil")
 	}
@@ -347,15 +386,35 @@ func userEmail(userID int) string {
 	return fmt.Sprintf("user@%d", userID)
 }
 
+// effectiveVLESSFlow returns the VLESS flow only for raw/TCP transports where
+// XTLS Vision is supported. Non-raw transports (xhttp, grpc) reject or fail on
+// xtls-rprx-vision in xray-core and must leave flow empty.
+func effectiveVLESSFlow(nc *model.NodeSpec) string {
+	if nc == nil {
+		return ""
+	}
+	flow := strings.TrimSpace(nc.Flow)
+	if flow == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(nc.Network)) {
+	case "", "tcp", "raw":
+		return flow
+	default:
+		return ""
+	}
+}
+
 func buildVLESSReality(base M, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
+	flow := effectiveVLESSFlow(nc)
 	clients := make([]M, 0, len(users))
 	for _, u := range users {
 		client := M{
 			"id":    u.UUID,
 			"email": userEmail(u.ID),
 		}
-		if nc.Flow != "" {
-			client["flow"] = nc.Flow
+		if flow != "" {
+			client["flow"] = flow
 		}
 		clients = append(clients, client)
 	}
@@ -828,7 +887,7 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 
 	// Raw custom routes remain the escape hatch, below structured rules.
 	for _, cr := range customRules {
-		xrayRules = append(xrayRules, M(cr))
+		xrayRules = append(xrayRules, deepCloneMap(cr))
 	}
 
 	for _, rule := range rules {
@@ -1010,15 +1069,43 @@ func copyStrings(src []string) []string {
 }
 
 func deepCloneMap(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
 	dst := make(map[string]interface{}, len(src))
 	for k, v := range src {
-		if sub, ok := v.(map[string]interface{}); ok {
-			dst[k] = deepCloneMap(sub)
-		} else {
-			dst[k] = v
-		}
+		dst[k] = deepCloneValue(v)
 	}
 	return dst
+}
+
+func deepCloneValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return deepCloneMap(val)
+	case map[interface{}]interface{}:
+		dst := make(map[string]interface{}, len(val))
+		for k, item := range val {
+			dst[fmt.Sprint(k)] = deepCloneValue(item)
+		}
+		return dst
+	case []interface{}:
+		dst := make([]interface{}, len(val))
+		for i, item := range val {
+			dst[i] = deepCloneValue(item)
+		}
+		return dst
+	case []map[string]interface{}:
+		dst := make([]map[string]interface{}, len(val))
+		for i, item := range val {
+			dst[i] = deepCloneMap(item)
+		}
+		return dst
+	case []string:
+		return copyStrings(val)
+	default:
+		return v
+	}
 }
 
 // sanitizeEmptyArrays recursively removes empty slices from a map.

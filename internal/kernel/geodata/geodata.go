@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -16,9 +17,15 @@ const (
 	xrayGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 )
 
-var httpClient = &http.Client{Timeout: 10 * time.Minute}
+var (
+	httpClient = &http.Client{Timeout: 10 * time.Minute}
+	ensureMu   sync.Mutex
+)
 
 func Ensure(dir string, needGeoIP, needGeoSite bool, _ string) error {
+	ensureMu.Lock()
+	defer ensureMu.Unlock()
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create geo_data_dir %q: %w", dir, err)
 	}
@@ -74,11 +81,11 @@ func atomicDownload(dst, url string) error {
 		return fmt.Errorf("unexpected HTTP status from %s: %s", url, resp.Status)
 	}
 
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
+	tmp := f.Name()
 	defer os.Remove(tmp)
 
 	if _, err := io.Copy(f, resp.Body); err != nil {
@@ -87,6 +94,9 @@ func atomicDownload(dst, url string) error {
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		return fmt.Errorf("rename to destination: %w", err)

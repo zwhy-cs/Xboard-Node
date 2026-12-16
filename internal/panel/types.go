@@ -1,28 +1,6 @@
 package panel
 
-import (
-	"encoding/json"
-	"fmt"
-	"strings"
-)
-
-// StringOrArray is a type that can unmarshal from either a JSON string or an array of strings.
-// When it's an array, the elements are joined with newlines.
-type StringOrArray string
-
-func (s *StringOrArray) UnmarshalJSON(data []byte) error {
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		*s = StringOrArray(str)
-		return nil
-	}
-	var arr []string
-	if err := json.Unmarshal(data, &arr); err == nil {
-		*s = StringOrArray(strings.Join(arr, "\n"))
-		return nil
-	}
-	return fmt.Errorf("StringOrArray: expected string or []string, got %s", string(data))
-}
+import "encoding/json"
 
 // HandshakeResponse is the response from POST /api/v2/server/handshake
 type HandshakeResponse struct {
@@ -81,7 +59,7 @@ type MachineBaseConfig struct {
 	PullInterval int `json:"pull_interval"`
 }
 
-// NodeConfig is the response from GET /api/v1/server/UniProxy/config
+// NodeConfig is the response from GET /api/v2/server/config (fallback /api/v1/server/UniProxy/config)
 type NodeConfig struct {
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
@@ -100,46 +78,17 @@ type NodeConfig struct {
 	CustomRoutes     []map[string]any  `json:"custom_routes,omitempty"`
 	CustomRouteRules []CustomRouteRule `json:"custom_route_rules,omitempty"`
 
-	// Certificate settings (Xboard extension)
-	CertConfig *CertConfig `json:"cert_config,omitempty"`
-	AutoTLS    bool        `json:"auto_tls,omitempty"` // Deprecated: use CertConfig
-	Domain     string      `json:"domain,omitempty"`   // Deprecated: use CertConfig
-
 	// Shadowsocks
 	Cipher    string `json:"cipher,omitempty"`
 	Plugin    string `json:"plugin,omitempty"`
 	PluginOpt string `json:"plugin_opts,omitempty"`
 	ServerKey string `json:"server_key,omitempty"`
 
-	// VMess / VLESS
+	// VLESS REALITY
 	TLS         int                    `json:"tls,omitempty"`
 	Flow        string                 `json:"flow,omitempty"`
 	Decryption  string                 `json:"decryption,omitempty"`
 	TLSSettings map[string]interface{} `json:"tls_settings,omitempty"`
-
-	// Trojan
-	Host       string `json:"host,omitempty"`
-	ServerName string `json:"server_name,omitempty"`
-
-	// Hysteria
-	Version      int    `json:"version,omitempty"`
-	UpMbps       int    `json:"up_mbps,omitempty"`
-	DownMbps     int    `json:"down_mbps,omitempty"`
-	Obfs         string `json:"obfs,omitempty"`
-	ObfsPassword string `json:"obfs-password,omitempty"`
-
-	// TUIC
-	CongestionControl string `json:"congestion_control,omitempty"`
-
-	// AnyTLS
-	PaddingScheme StringOrArray `json:"padding_scheme,omitempty"`
-
-	// Mieru
-	Transport      string `json:"transport,omitempty"`
-	TrafficPattern string `json:"traffic_pattern,omitempty"`
-
-	// Multiplex
-	Multiplex *MultiplexConfig `json:"multiplex,omitempty"`
 
 	// Proxy Protocol (supports both top-level and networkSettings for compatibility)
 	AcceptProxyProtocol bool `json:"accept_proxy_protocol,omitempty"`
@@ -161,58 +110,10 @@ func (nc *NodeConfig) GetProxyProtocol() bool {
 	return false
 }
 
-type MultiplexConfig struct {
-	Enabled        bool          `json:"enabled"`
-	Protocol       string        `json:"protocol"`
-	MaxConnections int           `json:"max_connections"`
-	MinStreams     int           `json:"min_streams"`
-	MaxStreams     int           `json:"max_streams"`
-	Padding        bool          `json:"padding"`
-	Brutal         *BrutalConfig `json:"brutal,omitempty"`
-}
-
-type BrutalConfig struct {
-	Enabled  bool `json:"enabled"`
-	UpMbps   int  `json:"up_mbps"`
-	DownMbps int  `json:"down_mbps"`
-}
-
-// CertConfig holds certificate automation settings from the panel.
-// The panel may send the mode field as either "cert_mode" or "mode";
-// a custom UnmarshalJSON handles both.
-type CertConfig struct {
-	CertMode    string            `json:"cert_mode"`    // none, dns, http, self, file, content
-	Domain      string            `json:"domain"`       // Certificate domain
-	Email       string            `json:"email"`        // ACME email
-	DNSProvider string            `json:"dns_provider"` // dns mode: cloudflare, alidns, etc.
-	DNSEnv      map[string]string `json:"dns_env"`      // Provider-specific API keys/tokens
-	HTTPPort    int               `json:"http_port"`    // ACME HTTP-01 local port (default 80)
-	CertFile    string            `json:"cert_file"`    // file mode: path to cert file
-	KeyFile     string            `json:"key_file"`     // file mode: path to key file
-	CertContent string            `json:"cert_content"` // content mode: certificate raw string
-	KeyContent  string            `json:"key_content"`  // content mode: private key raw string
-}
-
-func (c *CertConfig) UnmarshalJSON(data []byte) error {
-	type plain CertConfig
-	var raw struct {
-		plain
-		ModeFallback string `json:"mode"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	*c = CertConfig(raw.plain)
-	if c.CertMode == "" && raw.ModeFallback != "" {
-		c.CertMode = raw.ModeFallback
-	}
-	return nil
-}
-
 // OutboundConfig defines a custom outbound for kernel
 type OutboundConfig struct {
 	Tag      string         `json:"tag"`                 // Unique tag for routing
-	Protocol string         `json:"protocol"`            // vmess, vless, shadowsocks, wireguard, etc.
+	Protocol string         `json:"protocol"`            // freedom, blackhole, socks, http, vless, shadowsocks, etc.
 	Settings map[string]any `json:"settings,omitempty"`  // Protocol-specific settings
 	ProxyTag string         `json:"proxy_tag,omitempty"` // Chain proxy: next outbound tag
 }

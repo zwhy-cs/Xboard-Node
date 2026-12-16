@@ -20,6 +20,7 @@ func TestNodeSpecFromPanelValidated_AllowsTargetsFromCustomConfigOutbounds(t *te
 	_, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
 		Protocol:   "shadowsocks",
 		ServerPort: 8388,
+		Cipher:     "aes-128-gcm",
 		CustomOutbounds: []panel.OutboundConfig{{
 			Tag:      "proxy",
 			Protocol: "socks",
@@ -46,6 +47,7 @@ func TestNodeSpecFromPanelValidated_RejectsDuplicateTagsAcrossSources(t *testing
 	_, err := NodeSpecFromPanelValidated(&panel.NodeConfig{
 		Protocol:   "shadowsocks",
 		ServerPort: 8388,
+		Cipher:     "aes-128-gcm",
 		CustomOutbounds: []panel.OutboundConfig{{
 			Tag:      "warp",
 			Protocol: "socks",

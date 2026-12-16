@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"sort"
 	"sync"
@@ -141,15 +142,17 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return d.dispatchRateLimited(ctx, dest, email, sourceIP, isTCP, lim)
 	}
 
-	link, err := d.innerDisp.Dispatch(ctx, dest)
+	dispatchCtx, cancel := context.WithCancel(ctx)
+	link, err := d.innerDisp.Dispatch(dispatchCtx, dest)
 	if err != nil {
+		cancel()
 		if isTCP {
 			d.delConn(email, sourceIP)
 		}
 		return nil, err
 	}
 
-	d.trackLink(link, email, sourceIP, isTCP, nil, ctx)
+	d.trackLinkWithCancel(link, email, sourceIP, isTCP, nil, dispatchCtx, cancel)
 	return link, nil
 }
 
@@ -163,7 +166,15 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	isTCP bool,
 	lim *rate.Limiter,
 ) (*transport.Link, error) {
-	opt := pipe.OptionsFromContext(ctx)
+	dispatchCtx, cancel := context.WithCancel(ctx)
+	var inboundConn io.Closer
+	if ctx != nil {
+		if si := session.InboundFromContext(ctx); si != nil && si.Conn != nil {
+			inboundConn = si.Conn
+		}
+	}
+
+	opt := pipe.OptionsFromContext(dispatchCtx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
@@ -172,6 +183,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	var closed atomic.Bool
 	onClose := func() {
 		if closed.CompareAndSwap(false, true) {
+			cancel()
 			d.unregisterConn(email, connID)
 			if isTCP {
 				d.delConn(email, sourceIP)
@@ -181,10 +193,14 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	}
 
 	d.registerConnWithID(email, connID, func() {
+		cancel()
 		common.Interrupt(downlinkReader)
 		common.Interrupt(uplinkWriter)
 		common.Interrupt(uplinkReader)
 		common.Interrupt(downlinkWriter)
+		if inboundConn != nil {
+			_ = inboundConn.Close()
+		}
 		onClose()
 	})
 
@@ -192,7 +208,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
 		Writer: &closeTrackingWriter{
 			Writer:  uplinkWriter,
-			ctx:     ctx,
+			ctx:     dispatchCtx,
 			limiter: lim,
 			onClose: onClose,
 		},
@@ -202,13 +218,13 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		Reader: uplinkReader,
 		Writer: &closeTrackingWriter{
 			Writer:  downlinkWriter,
-			ctx:     ctx,
+			ctx:     dispatchCtx,
 			limiter: lim,
 		},
 	}
 
 	go func() {
-		if err := d.innerDisp.DispatchLink(ctx, dest, outboundLink); err != nil {
+		if err := d.innerDisp.DispatchLink(dispatchCtx, dest, outboundLink); err != nil {
 			common.Interrupt(uplinkReader)
 			common.Interrupt(downlinkWriter)
 		}
@@ -280,6 +296,7 @@ func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Accoun
 	d.mu.RLock()
 	hasPolicy := d.hasUserPolicy
 	uid := d.emailToUID[email]
+	hasAccountPolicy := d.validAccounts != nil
 	expectedAcc := d.validAccounts[email]
 	d.mu.RUnlock()
 
@@ -289,8 +306,13 @@ func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Accoun
 	if uid == 0 {
 		return errors.New("user revoked: " + email)
 	}
-	if account != nil && expectedAcc != nil && !expectedAcc.Equals(account) {
-		return errors.New("user credentials invalidated: " + email)
+	if hasAccountPolicy {
+		if expectedAcc == nil {
+			return errors.New("user credentials unavailable: " + email)
+		}
+		if account == nil || !expectedAcc.Equals(account) {
+			return errors.New("user credentials invalidated: " + email)
+		}
 	}
 	return nil
 }
@@ -307,6 +329,13 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourc
 	connID := d.nextConnID.Add(1)
 	origReader := link.Reader
 	origWriter := link.Writer
+
+	var inboundConn io.Closer
+	if ctx != nil {
+		if si := session.InboundFromContext(ctx); si != nil && si.Conn != nil {
+			inboundConn = si.Conn
+		}
+	}
 
 	var closed atomic.Bool
 	onClose := func() {
@@ -325,6 +354,9 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourc
 		}
 		common.Interrupt(origReader)
 		common.Interrupt(origWriter)
+		if inboundConn != nil {
+			_ = inboundConn.Close()
+		}
 		onClose()
 	})
 
@@ -531,27 +563,26 @@ func (d *LimitDispatcher) ResetConns() {
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 // Traffic bytes are intentionally left to xray's built-in stats pipeline.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
-	d.mu.RLock()
-	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
-
 	aliveIPs = make(map[int]map[string]bool)
 
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
+	// Deep-copy limitedIPs while holding RLock to prevent concurrent map iteration/write panics.
+	d.mu.RLock()
+	emailToUID := d.emailToUID
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
-		if uid == 0 {
+		if uid == 0 || len(ipsMap) == 0 {
 			continue
 		}
-		ipSet := make(map[string]bool, len(ipsMap))
+		ipSet := aliveIPs[uid]
+		if ipSet == nil {
+			ipSet = make(map[string]bool, len(ipsMap))
+			aliveIPs[uid] = ipSet
+		}
 		for ip := range ipsMap {
 			ipSet[ip] = true
 		}
-		if len(ipSet) > 0 {
-			aliveIPs[uid] = ipSet
-		}
 	}
+	d.mu.RUnlock()
 
 	// Collect IPs from unlimited users (lock-free).
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {

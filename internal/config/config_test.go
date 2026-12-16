@@ -23,7 +23,7 @@ panel:
   url: "https://panel.example.com"
   token: "secret-token"
   node_id: 5
-  node_type: "v2ray"
+  node_type: "vless"
 kernel:
   type: xray
   log_level: warn
@@ -43,7 +43,7 @@ log:
 	if cfg.Panel.NodeID != 5 {
 		t.Errorf("node_id: got %d", cfg.Panel.NodeID)
 	}
-	if cfg.Panel.NodeType != "v2ray" {
+	if cfg.Panel.NodeType != "vless" {
 		t.Errorf("node_type: got %q", cfg.Panel.NodeType)
 	}
 	if cfg.Kernel.Type != "xray" {
@@ -73,21 +73,14 @@ panel:
 	if cfg.Kernel.ConfigDir != expectedDir {
 		t.Errorf("default config_dir: got %q, want %q", cfg.Kernel.ConfigDir, expectedDir)
 	}
-	if cfg.Kernel.LogLevel != "warn" {
-		t.Errorf("default kernel log_level: got %q, want warn", cfg.Kernel.LogLevel)
+	if cfg.Kernel.LogLevel != "info" {
+		t.Errorf("default kernel log_level: got %q, want info", cfg.Kernel.LogLevel)
 	}
 	if cfg.Log.Level != "info" {
 		t.Errorf("default log.level: got %q, want info", cfg.Log.Level)
 	}
 	if cfg.Log.Output != "stdout" {
 		t.Errorf("default log.output: got %q, want stdout", cfg.Log.Output)
-	}
-	if cfg.Cert.HTTPPort != 80 {
-		t.Errorf("default http_port: got %d, want 80", cfg.Cert.HTTPPort)
-	}
-	expectedCertDir := filepath.Join(expectedDir, "certs")
-	if cfg.Cert.CertDir != expectedCertDir {
-		t.Errorf("default cert_dir: got %q, want %q", cfg.Cert.CertDir, expectedCertDir)
 	}
 }
 
@@ -156,8 +149,30 @@ kernel:
 	}
 }
 
-func TestLoad_MigratesLegacyKernelTypes(t *testing.T) {
-	for _, legacy := range []string{"auto", "singbox", "sing-box", "xray-core", "Xray"} {
+func TestLoad_NormalizesXrayKernelTypes(t *testing.T) {
+	for _, alias := range []string{"xray", "xray-core", "Xray"} {
+		t.Run(alias, func(t *testing.T) {
+			path := writeTemp(t, fmt.Sprintf(`
+panel:
+  url: "https://example.com"
+  token: "tok"
+  node_id: 1
+kernel:
+  type: %q
+`, alias))
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load(%q): %v", alias, err)
+			}
+			if cfg.Kernel.Type != "xray" {
+				t.Errorf("kernel.type: got %q, want xray", cfg.Kernel.Type)
+			}
+		})
+	}
+}
+
+func TestLoad_RejectsLegacyNonXrayKernelTypes(t *testing.T) {
+	for _, legacy := range []string{"auto", "singbox", "sing-box"} {
 		t.Run(legacy, func(t *testing.T) {
 			path := writeTemp(t, fmt.Sprintf(`
 panel:
@@ -167,14 +182,37 @@ panel:
 kernel:
   type: %q
 `, legacy))
-			cfg, err := Load(path)
-			if err != nil {
-				t.Fatalf("Load(%q): %v", legacy, err)
-			}
-			if cfg.Kernel.Type != "xray" {
-				t.Errorf("kernel.type: got %q, want xray", cfg.Kernel.Type)
+			if _, err := Load(path); err == nil {
+				t.Fatalf("expected error for unsupported kernel.type %q", legacy)
 			}
 		})
+	}
+}
+
+func TestInitLogger_ClosesPreviousLogFile(t *testing.T) {
+	dir := t.TempDir()
+	logPath1 := filepath.Join(dir, "node1.log")
+	logPath2 := filepath.Join(dir, "node2.log")
+
+	InitLogger(LogConfig{Level: "info", Output: logPath1})
+	logFileMu.Lock()
+	first := activeLogFile
+	logFileMu.Unlock()
+	if first == nil {
+		t.Fatal("expected activeLogFile to be set for file output")
+	}
+
+	InitLogger(LogConfig{Level: "info", Output: logPath2})
+	if _, err := first.WriteString("should fail"); err == nil {
+		t.Fatal("expected first log file to be closed after switching log output")
+	}
+
+	InitLogger(LogConfig{Level: "info", Output: "stdout"})
+	logFileMu.Lock()
+	cur := activeLogFile
+	logFileMu.Unlock()
+	if cur != nil {
+		t.Fatal("expected activeLogFile to be nil after switching back to stdout")
 	}
 }
 
@@ -196,22 +234,7 @@ kernel:
 	}
 }
 
-func TestLoad_AutoTLS_NoDomain(t *testing.T) {
-	path := writeTemp(t, `
-panel:
-  url: "https://example.com"
-  token: "tok"
-  node_id: 1
-cert:
-  auto_tls: true
-`)
-	_, err := Load(path)
-	if err == nil {
-		t.Fatal("expected error for auto_tls without domain")
-	}
-}
-
-func TestLoad_AutoTLS_WithDomain(t *testing.T) {
+func TestLoad_LegacyCertBlockIgnored(t *testing.T) {
 	path := writeTemp(t, `
 panel:
   url: "https://example.com"
@@ -220,17 +243,15 @@ panel:
 cert:
   auto_tls: true
   domain: "node.example.com"
-  email: "admin@example.com"
+  cert_file: "/custom/cert.pem"
+  key_file: "/custom/key.pem"
 `)
 	cfg, err := Load(path)
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("expected legacy cert block to be harmlessly ignored, got: %v", err)
 	}
-	if !cfg.Cert.AutoTLS {
-		t.Error("auto_tls should be true")
-	}
-	if cfg.Cert.Domain != "node.example.com" {
-		t.Errorf("domain: got %q", cfg.Cert.Domain)
+	if cfg.Panel.NodeID != 1 {
+		t.Errorf("node_id: got %d, want 1", cfg.Panel.NodeID)
 	}
 }
 
@@ -246,28 +267,6 @@ func TestLoad_InvalidYAML(t *testing.T) {
 	_, err := Load(path)
 	if err == nil {
 		t.Fatal("expected error for invalid YAML")
-	}
-}
-
-func TestLoad_CustomCert(t *testing.T) {
-	path := writeTemp(t, `
-panel:
-  url: "https://example.com"
-  token: "tok"
-  node_id: 1
-cert:
-  cert_file: "/custom/cert.pem"
-  key_file: "/custom/key.pem"
-`)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Cert.CertFile != "/custom/cert.pem" {
-		t.Errorf("cert_file: got %q", cfg.Cert.CertFile)
-	}
-	if cfg.Cert.KeyFile != "/custom/key.pem" {
-		t.Errorf("key_file: got %q", cfg.Cert.KeyFile)
 	}
 }
 
@@ -594,26 +593,5 @@ instances:
 		if s1 != s2 {
 			t.Errorf("instance %q config_dir suffix differs: %q vs %q", id, s1, s2)
 		}
-	}
-}
-
-func TestInheritFrom_AutoTLSNotForcedWhenChildHasCertMode(t *testing.T) {
-	parent := &Config{Cert: CertConfig{AutoTLS: true, Domain: "example.com"}}
-	child := &Config{Cert: CertConfig{CertMode: "file", CertFile: "/etc/cert.pem"}}
-	child.inheritFrom(parent)
-	if child.Cert.AutoTLS {
-		t.Error("auto_tls should NOT be inherited when child has explicit cert_mode")
-	}
-	if child.Cert.Domain != "example.com" {
-		t.Errorf("domain: got %q, want %q", child.Cert.Domain, "example.com")
-	}
-}
-
-func TestInheritFrom_AutoTLSInheritedWhenChildHasNoCertConfig(t *testing.T) {
-	parent := &Config{Cert: CertConfig{AutoTLS: true, Domain: "example.com"}}
-	child := &Config{}
-	child.inheritFrom(parent)
-	if !child.Cert.AutoTLS {
-		t.Error("auto_tls should be inherited when child has no cert config")
 	}
 }

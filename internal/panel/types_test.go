@@ -5,83 +5,24 @@ import (
 	"testing"
 )
 
-func TestStringOrArray_UnmarshalString(t *testing.T) {
-	input := `"hello world"`
-	var s StringOrArray
-	if err := json.Unmarshal([]byte(input), &s); err != nil {
-		t.Fatalf("unmarshal string: %v", err)
-	}
-	if string(s) != "hello world" {
-		t.Errorf("got %q, want %q", s, "hello world")
-	}
-}
-
-func TestStringOrArray_UnmarshalArray(t *testing.T) {
-	input := `["stop=8","0=30-30","1=100-400"]`
-	var s StringOrArray
-	if err := json.Unmarshal([]byte(input), &s); err != nil {
-		t.Fatalf("unmarshal array: %v", err)
-	}
-	want := "stop=8\n0=30-30\n1=100-400"
-	if string(s) != want {
-		t.Errorf("got %q, want %q", s, want)
-	}
-}
-
-func TestStringOrArray_UnmarshalEmptyArray(t *testing.T) {
-	input := `[]`
-	var s StringOrArray
-	if err := json.Unmarshal([]byte(input), &s); err != nil {
-		t.Fatalf("unmarshal empty array: %v", err)
-	}
-	if string(s) != "" {
-		t.Errorf("got %q, want empty", s)
-	}
-}
-
-func TestStringOrArray_UnmarshalNull(t *testing.T) {
-	input := `null`
-	var s StringOrArray
-	if err := json.Unmarshal([]byte(input), &s); err != nil {
-		t.Fatalf("unmarshal null: %v", err)
-	}
-	if string(s) != "" {
-		t.Errorf("got %q, want empty", s)
-	}
-}
-
-func TestNodeConfig_UnmarshalWithPaddingSchemeArray(t *testing.T) {
+func TestNodeConfig_UnmarshalIgnoresUnsupportedProtocolFields(t *testing.T) {
 	input := `{
-		"protocol": "anytls",
+		"protocol": "vless",
 		"server_port": 443,
-		"padding_scheme": ["stop=8", "0=30-30", "1=100-400"]
+		"tls": 2,
+		"flow": "xtls-rprx-vision",
+		"tls_settings": {"private_key": "pk", "server_name": "www.example.com"},
+		"cert_config": {"mode": "self", "domain": "example.com"},
+		"multiplex": {"enabled": true, "protocol": "smux"},
+		"padding_scheme": ["stop=8", "0=30-30"],
+		"congestion_control": "bbr"
 	}`
 	var nc NodeConfig
 	if err := json.Unmarshal([]byte(input), &nc); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if nc.Protocol != "anytls" {
-		t.Errorf("protocol: got %q, want %q", nc.Protocol, "anytls")
-	}
-	want := "stop=8\n0=30-30\n1=100-400"
-	if string(nc.PaddingScheme) != want {
-		t.Errorf("padding_scheme: got %q, want %q", nc.PaddingScheme, want)
-	}
-}
-
-func TestNodeConfig_UnmarshalWithPaddingSchemeString(t *testing.T) {
-	input := `{
-		"protocol": "anytls",
-		"server_port": 443,
-		"padding_scheme": "stop=8\n0=30-30"
-	}`
-	var nc NodeConfig
-	if err := json.Unmarshal([]byte(input), &nc); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	want := "stop=8\n0=30-30"
-	if string(nc.PaddingScheme) != want {
-		t.Errorf("padding_scheme: got %q, want %q", nc.PaddingScheme, want)
+	if nc.Protocol != "vless" || nc.ServerPort != 443 || nc.TLS != 2 || nc.Flow != "xtls-rprx-vision" {
+		t.Fatalf("unexpected decoded config: %+v", nc)
 	}
 }
 
