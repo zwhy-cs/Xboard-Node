@@ -17,16 +17,12 @@ type M = map[string]interface{}
 const fixedXrayLogLevel = "warning"
 
 // fixedDNSConfig returns the enforced IPv4-only DNS configuration using
-// Google DoH (DOHL local mode via IPv4 endpoints so DoH bypasses routing,
-// never depends on host /etc/resolv.conf, and has no self-resolution loop).
+// 8.8.8.8 and 8.8.4.4 directly.
 func fixedDNSConfig() M {
 	return M{
-		"hosts": M{
-			"dns.google": []string{"8.8.8.8", "8.8.4.4"},
-		},
 		"servers": []string{
-			"https+local://8.8.8.8/dns-query",
-			"https+local://8.8.4.4/dns-query",
+			"8.8.8.8",
+			"8.8.4.4",
 		},
 		"queryStrategy": "UseIPv4",
 	}
@@ -37,8 +33,8 @@ func fixedDNSConfig() M {
 // = "ForceIPv4" (the upstream xray-core v26.11+ canonical setting, which also
 // drives freedom's FullCone UDP PacketWriter via resolveStrategy) and strips
 // deprecated freedom settings-level domainStrategy/targetStrategy so all
-// outbound traffic strictly resolves IPv4 through the fixed Google DoH DNS
-// (https+local://8.8.8.8/dns-query, https+local://8.8.4.4/dns-query).
+// outbound traffic strictly resolves IPv4 through the fixed DNS servers
+// (8.8.8.8 and 8.8.4.4).
 func enforceOutboundsIPv4(outbounds []M) {
 	for _, ob := range outbounds {
 		proto := strings.ToLower(strings.TrimSpace(fmt.Sprint(ob["protocol"])))

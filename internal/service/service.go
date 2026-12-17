@@ -884,18 +884,6 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	return true
 }
 
-// ensureRunning starts the kernel if it is not running and there are users +
-// config available. Returns true if the kernel is running afterwards.
-func (s *Service) ensureRunning() bool {
-	if s.kernel.IsRunning() {
-		return true
-	}
-	if len(s.lastUsers) > 0 && s.lastConfig != nil {
-		return s.startKernel(s.lastConfig, s.lastUsers)
-	}
-	return false
-}
-
 // ─── User update entry points ───────────────────────────────────────────────
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
@@ -908,7 +896,10 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 			s.lastUserHash = newHash
 		}
 		if s.kernel.IsRunning() {
-			s.kernel.Stop()
+			_, _, _ = s.kernel.UpdateUsers(nil)
+			if s.kernel.IsRunning() {
+				s.kernel.Stop()
+			}
 		}
 		s.appliedState.Users = nil
 		if s.nodeLog != nil {
@@ -1080,8 +1071,11 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	}
 
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
-		if len(s.lastUsers) == 0 {
-			s.kernel.Stop()
+		if len(s.lastUsers) == 0 && s.kernel.IsRunning() {
+			_, _, _ = s.kernel.UpdateUsers(nil)
+			if s.kernel.IsRunning() {
+				s.kernel.Stop()
+			}
 			s.appliedState.Users = nil
 		}
 		return true

@@ -6,8 +6,6 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
-
-	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
 // snapshot is an immutable point-in-time view of tracker state.
@@ -31,7 +29,7 @@ type snapshot struct {
 //
 // Thread safety: Process() acquires mu to update internal state, then
 // atomically publishes a new snapshot. All read methods (Flush*,
-// CurrentOnline, LogStats, *Speed) read the snapshot lock-free.
+// CurrentOnline, *Speed) read the snapshot lock-free.
 // This eliminates contention between the 10s Process tick and the 60s
 // flush/push tick.
 type Tracker struct {
@@ -272,13 +270,6 @@ func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
 		}
 		t.aliveIPsBuf[uid] = ips
 	}
-}
-
-// LogStats logs current tracking statistics.
-// Lock-free: reads from live snapshot.
-func (t *Tracker) LogStats() {
-	s := t.live.Load()
-	nlog.TrackerStats(s.connCount, len(s.online))
 }
 
 // ActiveConnections returns the last observed active connection count.

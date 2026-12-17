@@ -780,3 +780,29 @@ func TestPullViaAPIAsyncAppliesUsersOnPartialPollConfigValidationError(t *testin
 		t.Fatalf("lastUsers = %+v, want uuid-reset", s.lastUsers)
 	}
 }
+
+func TestApplyUserUpdateEmptyRevokesActiveUsersBeforeStop(t *testing.T) {
+	k := &fakeKernel{running: true}
+	var gotUsers []model.UserSpec
+	calledUpdate := false
+	k.onUpdateUsers = func(users []model.UserSpec) {
+		calledUpdate = true
+		gotUsers = users
+	}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless", ServerPort: 443, TLS: 2}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "uuid-old"}})
+
+	if ok := s.applyUserUpdate(context.Background(), []model.UserSpec{}, computeUserHash(nil)); !ok {
+		t.Fatal("expected applyUserUpdate(empty) to succeed")
+	}
+	if !calledUpdate || gotUsers != nil {
+		t.Fatalf("expected UpdateUsers(nil) to be called to revoke active connections immediately, called=%v users=%#v", calledUpdate, gotUsers)
+	}
+	if k.IsRunning() {
+		t.Fatal("expected kernel to be stopped after users cleared")
+	}
+	if len(s.appliedState.Users) != 0 {
+		t.Fatalf("expected appliedState.Users to be empty, got %#v", s.appliedState.Users)
+	}
+}

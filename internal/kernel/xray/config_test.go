@@ -510,17 +510,12 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 	}
 	servers, ok := dnsCfg["servers"].([]string)
 	if !ok || len(servers) != 2 ||
-		servers[0] != "https+local://8.8.8.8/dns-query" ||
-		servers[1] != "https+local://8.8.4.4/dns-query" {
-		t.Fatalf("dns.servers = %v, want [https+local://8.8.8.8/dns-query https+local://8.8.4.4/dns-query]", dnsCfg["servers"])
+		servers[0] != "8.8.8.8" ||
+		servers[1] != "8.8.4.4" {
+		t.Fatalf("dns.servers = %v, want [8.8.8.8 8.8.4.4]", dnsCfg["servers"])
 	}
-	hosts, ok := dnsCfg["hosts"].(M)
-	if !ok {
-		t.Fatalf("missing dns.hosts in config: %v", dnsCfg)
-	}
-	googleHosts, ok := hosts["dns.google"].([]string)
-	if !ok || len(googleHosts) != 2 || googleHosts[0] != "8.8.8.8" || googleHosts[1] != "8.8.4.4" {
-		t.Fatalf("dns.hosts[dns.google] = %v, want [8.8.8.8 8.8.4.4]", hosts["dns.google"])
+	if _, hasHosts := dnsCfg["hosts"]; hasHosts {
+		t.Fatalf("unexpected dns.hosts in plain IPv4 DNS config: %v", dnsCfg["hosts"])
 	}
 
 	outbounds := cfg["outbounds"].([]M)
@@ -963,7 +958,7 @@ func TestBuildConfig_DoesNotMutateSharedCustomOutboundMaps(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
+func TestBuildConfig_FixedDNSAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 	validPK := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	nc := panel.NodeConfig{
 		Protocol:   "vless",
@@ -993,7 +988,7 @@ func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 	}
 	pbCfg, err := jsonCfg.Build()
 	if err != nil {
-		t.Fatalf("conf.Config.Build() failed for Google DoH + UseIPv4 config: %v", err)
+		t.Fatalf("conf.Config.Build() failed for fixed DNS + UseIPv4 config: %v", err)
 	}
 
 	var (
@@ -1013,14 +1008,9 @@ func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 				t.Fatalf("dns.QueryStrategy = %v, want USE_IP4", c.QueryStrategy)
 			}
 			if len(c.NameServer) != 2 ||
-				c.NameServer[0].Address.Address.GetDomain() != "https+local://8.8.8.8/dns-query" ||
-				c.NameServer[1].Address.Address.GetDomain() != "https+local://8.8.4.4/dns-query" {
+				stdnet.IP(c.NameServer[0].Address.Address.GetIp()).String() != "8.8.8.8" ||
+				stdnet.IP(c.NameServer[1].Address.Address.GetIp()).String() != "8.8.4.4" {
 				t.Fatalf("unexpected built DNS nameservers: %+v", c.NameServer)
-			}
-			if len(c.StaticHosts) != 1 || len(c.StaticHosts[0].Ip) != 2 ||
-				stdnet.IP(c.StaticHosts[0].Ip[0]).String() != "8.8.8.8" ||
-				stdnet.IP(c.StaticHosts[0].Ip[1]).String() != "8.8.4.4" {
-				t.Fatalf("unexpected built DNS static hosts: %+v", c.StaticHosts)
 			}
 		case *appRouter.Config:
 			checkedRouter = true
@@ -1046,7 +1036,7 @@ func TestBuildConfig_GoogleDoHAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 
 	xrayInst, err := xrayCore.New(pbCfg)
 	if err != nil {
-		t.Fatalf("xrayCore.New(Google DoH + UseIPv4) failed: %v", err)
+		t.Fatalf("xrayCore.New(fixed DNS + UseIPv4) failed: %v", err)
 	}
 	_ = xrayInst.Close()
 }

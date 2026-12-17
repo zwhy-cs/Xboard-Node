@@ -843,13 +843,13 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if nc == nil {
 		return
 	}
-	needIP := kernel.NeedsGeoIP(nc.Routes)
-	needSite := kernel.NeedsGeoSite(nc.Routes)
+	needIP := kernel.NeedsGeoIP(nc.Routes) || kernel.CustomRoutesHavePrefix(nc.CustomRoutes, "ip", "geoip:")
+	needSite := kernel.NeedsGeoSite(nc.Routes) || kernel.CustomRoutesHavePrefix(nc.CustomRoutes, "domain", "geosite:")
 	if !needIP && !needSite {
 		return
 	}
 	dir := x.cfg.GeoDataDir
-	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
+	if err := geodata.Ensure(dir, needIP, needSite); err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
 }
@@ -923,12 +923,6 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	}
 }
 
-// statsKeyForUser returns the email identifier used by xray-core's stats
-// pipeline for the given user.
-func statsKeyForUser(_ string, u model.UserSpec) string {
-	return userEmail(u.ID)
-}
-
 // harvestStatsLocked drains unread per-user counters from inst into x.cumTraffic.
 // Must be called with x.mu held.
 func (x *Xray) harvestStatsLocked(inst *xrayCore.Instance, users []model.UserSpec) {
@@ -947,7 +941,7 @@ func (x *Xray) harvestStatsLocked(inst *xrayCore.Instance, users []model.UserSpe
 		x.cumTraffic = make(map[int][2]int64)
 	}
 	for _, u := range users {
-		key := statsKeyForUser(x.protocol, u)
+		key := userEmail(u.ID)
 		var dUp, dDown int64
 		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>uplink", key)); c != nil {
 			dUp = c.Set(0)

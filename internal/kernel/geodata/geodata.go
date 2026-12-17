@@ -22,7 +22,7 @@ var (
 	ensureMu   sync.Mutex
 )
 
-func Ensure(dir string, needGeoIP, needGeoSite bool, _ string) error {
+func Ensure(dir string, needGeoIP, needGeoSite bool) error {
 	ensureMu.Lock()
 	defer ensureMu.Unlock()
 

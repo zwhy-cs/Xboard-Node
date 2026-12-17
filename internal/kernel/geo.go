@@ -29,3 +29,32 @@ func NeedsGeoSite(routes []model.RouteRule) bool {
 	}
 	return false
 }
+
+// CustomRoutesHavePrefix returns true when any custom route rule's "ip" or
+// "domain" matcher contains an entry starting with prefix (e.g. "geoip:" or "geosite:").
+func CustomRoutesHavePrefix(customRoutes []map[string]any, field, prefix string) bool {
+	for _, rule := range customRoutes {
+		if rule == nil {
+			continue
+		}
+		switch v := rule[field].(type) {
+		case string:
+			if strings.HasPrefix(strings.TrimSpace(v), prefix) {
+				return true
+			}
+		case []string:
+			for _, item := range v {
+				if strings.HasPrefix(strings.TrimSpace(item), prefix) {
+					return true
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok && strings.HasPrefix(strings.TrimSpace(s), prefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

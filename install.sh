@@ -422,10 +422,10 @@ EOF
 
     BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$BACKUP_PATH"
-    [ -x "$BINARY_PATH" ] && cp "$BINARY_PATH" "$BACKUP_PATH/xboard-node"
-    [ -x "$CLI_PATH" ] && cp "$CLI_PATH" "$BACKUP_PATH/xbctl"
-    [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"
-    [ -f "$CREDENTIALS_FILE" ] && cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"
+    if [ -x "$BINARY_PATH" ]; then cp "$BINARY_PATH" "$BACKUP_PATH/xboard-node"; fi
+    if [ -x "$CLI_PATH" ]; then cp "$CLI_PATH" "$BACKUP_PATH/xbctl"; fi
+    if [ -f "$CONFIG_FILE" ]; then cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"; fi
+    if [ -f "$CREDENTIALS_FILE" ]; then cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"; fi
     if [ -f "$SERVICE_PATH" ]; then
         cp "$SERVICE_PATH" "$BACKUP_PATH/${SERVICE_NAME}"
         SERVICE_EXISTED=1
@@ -487,9 +487,10 @@ systemd_scan_dirs() {
         [ -d "$base" ] || continue
         echo "$base"
         for sub in "${base}"/*.wants "${base}"/*.requires; do
-            [ -d "$sub" ] && echo "$sub"
+            if [ -d "$sub" ]; then echo "$sub"; fi
         done
     done
+    return 0
 }
 
 perform_uninstall() {
@@ -559,14 +560,20 @@ perform_uninstall() {
     local residuals=()
     local rem_pids
     rem_pids=$(find_xboard_pids || true)
-    [ -n "$rem_pids" ] && residuals+=("running xboard-node process(es): ${rem_pids//$'\n'/,}")
+    if [ -n "$rem_pids" ]; then
+        residuals+=("running xboard-node process(es): ${rem_pids//$'\n'/,}")
+    fi
     while IFS= read -r dir; do
         for entry in "${dir}"/xboard-node*.service "${dir}"/xboard-node*.service.d; do
-            [ -e "$entry" ] || [ -L "$entry" ] && residuals+=("systemd artifact: ${entry}")
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                residuals+=("systemd artifact: ${entry}")
+            fi
         done
     done < <(systemd_scan_dirs)
     for p in "$BINARY_PATH" "$CLI_PATH" "/usr/bin/xboard-node" "/usr/bin/xbctl" "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}"; do
-        [ -e "$p" ] || [ -L "$p" ] && residuals+=("path: ${p}")
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            residuals+=("path: ${p}")
+        fi
     done
 
     if [ "${#residuals[@]}" -gt 0 ]; then
