@@ -152,7 +152,9 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return nil, err
 	}
 
-	d.trackLinkWithCancel(link, email, sourceIP, isTCP, nil, dispatchCtx, cancel)
+	if _, err := d.trackLinkWithCancel(link, email, sourceIP, isTCP, nil, dispatchCtx, cancel); err != nil {
+		return nil, err
+	}
 	return link, nil
 }
 
@@ -167,12 +169,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	lim *rate.Limiter,
 ) (*transport.Link, error) {
 	dispatchCtx, cancel := context.WithCancel(ctx)
-	var inboundConn io.Closer
-	if ctx != nil {
-		if si := session.InboundFromContext(ctx); si != nil && si.Conn != nil {
-			inboundConn = si.Conn
-		}
-	}
+	account, inboundConn := inboundDetails(ctx)
 
 	opt := pipe.OptionsFromContext(dispatchCtx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -192,7 +189,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		}
 	}
 
-	d.registerConnWithID(email, connID, func() {
+	err := d.registerConnWithID(email, account, connID, func() {
 		cancel()
 		common.Interrupt(downlinkReader)
 		common.Interrupt(uplinkWriter)
@@ -203,6 +200,9 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		}
 		onClose()
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	inboundLink := &transport.Link{
 		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
@@ -245,7 +245,10 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	if email != "" {
 		ctx, cancel = context.WithCancel(ctx)
 		lim := d.resolveSpeedLimiter(email)
-		release = d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, cancel)
+		release, err = d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, cancel)
+		if err != nil {
+			return err
+		}
 		if lim != nil {
 			link.Reader = &rateLimitedReader{
 				Reader:  link.Reader,
@@ -294,19 +297,19 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // streams after a subscription reset (UUID rotation) or user removal.
 func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Account) error {
 	d.mu.RLock()
-	hasPolicy := d.hasUserPolicy
-	uid := d.emailToUID[email]
-	hasAccountPolicy := d.validAccounts != nil
-	expectedAcc := d.validAccounts[email]
-	d.mu.RUnlock()
+	defer d.mu.RUnlock()
+	return d.verifyActiveUserLocked(email, account)
+}
 
-	if !hasPolicy {
+func (d *LimitDispatcher) verifyActiveUserLocked(email string, account protocol.Account) error {
+	if !d.hasUserPolicy {
 		return nil
 	}
-	if uid == 0 {
+	if d.emailToUID[email] == 0 {
 		return errors.New("user revoked: " + email)
 	}
-	if hasAccountPolicy {
+	if d.validAccounts != nil {
+		expectedAcc := d.validAccounts[email]
 		if expectedAcc == nil {
 			return errors.New("user credentials unavailable: " + email)
 		}
@@ -317,25 +320,31 @@ func (d *LimitDispatcher) verifyActiveUser(email string, account protocol.Accoun
 	return nil
 }
 
+func inboundDetails(ctx context.Context) (protocol.Account, io.Closer) {
+	si := session.InboundFromContext(ctx)
+	if si == nil {
+		return nil, nil
+	}
+	if si.User == nil {
+		return nil, si.Conn
+	}
+	return si.User.Account, si.Conn
+}
+
 // trackLink wraps link.Writer for connection lifecycle tracking (and optional
 // rate limiting) without touching link.Reader, keeping mux/XUDP compatible.
 // Returns the idempotent release callback.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) func() {
+func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) (func(), error) {
 	return d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, nil)
 }
 
-func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) func() {
+func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) (func(), error) {
 	d.connCount.Add(1)
 	connID := d.nextConnID.Add(1)
 	origReader := link.Reader
 	origWriter := link.Writer
 
-	var inboundConn io.Closer
-	if ctx != nil {
-		if si := session.InboundFromContext(ctx); si != nil && si.Conn != nil {
-			inboundConn = si.Conn
-		}
-	}
+	account, inboundConn := inboundDetails(ctx)
 
 	var closed atomic.Bool
 	onClose := func() {
@@ -348,7 +357,7 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourc
 		}
 	}
 
-	d.registerConnWithID(email, connID, func() {
+	err := d.registerConnWithID(email, account, connID, func() {
 		if cancel != nil {
 			cancel()
 		}
@@ -359,6 +368,9 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourc
 		}
 		onClose()
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	link.Writer = &closeTrackingWriter{
 		Writer:  origWriter,
@@ -366,10 +378,18 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourc
 		limiter: lim,
 		onClose: onClose,
 	}
-	return onClose
+	return onClose, nil
 }
 
-func (d *LimitDispatcher) registerConnWithID(email string, connID uint64, kick func()) {
+func (d *LimitDispatcher) registerConnWithID(email string, account protocol.Account, connID uint64, kick func()) error {
+	// Rotation publishes the new policy before calling CloseUser. Keep the
+	// read lock through registration so CloseUser cannot miss an old session.
+	d.mu.RLock()
+	if err := d.verifyActiveUserLocked(email, account); err != nil {
+		d.mu.RUnlock()
+		kick() // Only this link is stale. Cleanup may reacquire both locks.
+		return err
+	}
 	d.activeConnsMu.Lock()
 	if d.activeConns == nil {
 		d.activeConns = make(map[string]map[uint64]func())
@@ -381,6 +401,8 @@ func (d *LimitDispatcher) registerConnWithID(email string, connID uint64, kick f
 	}
 	conns[connID] = kick
 	d.activeConnsMu.Unlock()
+	d.mu.RUnlock()
+	return nil
 }
 
 func (d *LimitDispatcher) unregisterConn(email string, connID uint64) {
@@ -660,39 +682,12 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 		return false
 	}
 
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-	d.mu.RUnlock()
-
-	// Over limit — need write lock for deterministic check.
+	// A reset can release the last session and delete this user's IP map.
+	// Check and reserve the slot under the same lock.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
+	ips := d.limitedIPs[email]
 	if ips == nil {
 		ips = make(map[string]int)
 		d.limitedIPs[email] = ips

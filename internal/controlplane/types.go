@@ -35,6 +35,7 @@ type APIMetrics struct {
 type Bootstrap struct {
 	PushInterval int
 	PullInterval int
+	Revoked      <-chan error
 	Push         PushClient
 	Config       *model.NodeSpec
 	Users        []model.UserSpec

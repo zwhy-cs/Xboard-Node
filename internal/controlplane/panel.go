@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,7 +38,7 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 		return Bootstrap{}, fmt.Errorf("handshake: %w", err)
 	}
 
-	bootstrap := Bootstrap{PushInterval: hs.Settings.PushInterval, PullInterval: hs.Settings.PullInterval}
+	bootstrap := Bootstrap{PushInterval: hs.Settings.PushInterval, PullInterval: hs.Settings.PullInterval, Revoked: p.client.Revoked()}
 	if hs.WebSocket.Enabled && hs.WebSocket.WSURL != "" {
 		bootstrap.Push = p.newPushClient(metricsFn, events, statuses, hs.WebSocket.WSURL)
 		return bootstrap, nil
@@ -69,6 +70,27 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	}
 	bootstrap.Users = model.UserSpecsFromPanel(users)
 	return bootstrap, nil
+}
+
+// RetryRevoked keeps only the affected instance offline until a fresh session
+// succeeds. A new session has no cached users, ETags or queued WS events.
+func RetryRevoked(ctx context.Context, err error, interval time.Duration, restart func() error) error {
+	if !errors.Is(err, panel.ErrAccessRevoked) {
+		return err
+	}
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	for err != nil {
+		nlog.Core().Warn("instance suspended, waiting to reauthorize", "error", err, "retry_in", interval)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(interval):
+			err = restart()
+		}
+	}
+	return nil
 }
 
 func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
@@ -164,6 +186,10 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 		p.cfg.NodeID,
 		cfg,
 		func(event panel.WSEvent) {
+			if event.Config.Disabled() {
+				p.client.Revoke("node disabled")
+				return
+			}
 			translated, err := TranslateWSEvent(event)
 			if err != nil {
 				nlog.Core().Warn("invalid ws event config, dropping event", "type", event.Type, "error", err)

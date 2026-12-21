@@ -99,16 +99,9 @@ func (x *Xray) Protocols() []string {
 // instance fails after stopping the old one, Start attempts to roll back.
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	// ── Phase 1: Build and validate config (no shared state) ────────────
-	x.ensureGeoData(nodeConfig)
-
-	data, err := marshalConfig(nodeConfig, users)
+	pbConfig, err := x.loadConfig(nodeConfig, users)
 	if err != nil {
 		return err
-	}
-
-	pbConfig, err := loadJSONConfigWithAssetDir(data, x.cfg.GeoDataDir)
-	if err != nil {
-		return fmt.Errorf("parse xray config: %w", err)
 	}
 
 	// ── Phase 2: Create new instance (global lock for LD capture) ───────
@@ -213,11 +206,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 }
 
 func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
-	data, err := marshalConfig(nodeConfig, users)
-	if err != nil {
-		return err
-	}
-	pbConfig, err := loadJSONConfigWithAssetDir(data, x.cfg.GeoDataDir)
+	pbConfig, err := x.loadConfig(nodeConfig, users)
 	if err != nil {
 		return err
 	}
@@ -249,26 +238,40 @@ func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec)
 	return nil
 }
 
-// Reload updates dispatcher limits and handles configuration changes.
-// Since Xray does not support granular inbound reconstruction without an
-// instance restart for most transport/REALITY settings, it triggers a full
-// restart if any kernel-affecting fields (hash mismatch) have changed.
+// Reload keeps session tracking and traffic counters on the live instance
+// when only listeners or routing rules change.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash
-	if same {
+	oldHash := x.lastKernelHash
+	if oldHash == newHash {
 		x.users = append([]model.UserSpec(nil), users...)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
+	inst, old := x.instance, x.nodeConfig
 	x.mu.Unlock()
 
-	nlog.Core().Info("xray: configuration changed, performing full restart")
-	return x.Start(nodeConfig, users)
+	// User lists from WS delta merges can arrive in any order. Compare IDs
+	// and credentials independently of ordering and speed/device limits.
+	if !x.IsRunning() || inst == nil || old == nil || old.Protocol != nodeConfig.Protocol ||
+		old.Cipher != nodeConfig.Cipher || old.ServerKey != nodeConfig.ServerKey ||
+		kernel.ComputeHash(old, users) != oldHash {
+		return x.Start(nodeConfig, users)
+	}
+	if err := x.reloadLive(inst, old, nodeConfig, users); err != nil {
+		return err
+	}
+	x.mu.Lock()
+	x.nodeConfig = nodeConfig
+	x.users = append([]model.UserSpec(nil), users...)
+	x.lastKernelHash = newHash
+	x.mu.Unlock()
+	x.updateDispatcherLimits(users)
+	return nil
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
@@ -866,18 +869,18 @@ func loadJSONConfigWithAssetDir(data []byte, assetDir string) (*xrayCore.Config,
 	return serial.LoadJSONConfig(bytes.NewReader(data))
 }
 
-// marshalConfig builds the xray JSON config and returns the raw bytes.
-func marshalConfig(nc *model.NodeSpec, users []model.UserSpec) ([]byte, error) {
+func (x *Xray) loadConfig(nc *model.NodeSpec, users []model.UserSpec) (*xrayCore.Config, error) {
+	x.ensureGeoData(nc)
 	cfgMap, err := buildConfigValidated(nc, users)
 	if err != nil {
 		return nil, err
 	}
-	data, err := json.MarshalIndent(cfgMap, "", "  ")
+	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
 	nlog.Core().Debug("xray config generated", "len", len(data))
-	return data, nil
+	return loadJSONConfigWithAssetDir(data, x.cfg.GeoDataDir)
 }
 
 // startWithTimeout runs instance.Start() with a bounded deadline.

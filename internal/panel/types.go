@@ -61,6 +61,7 @@ type MachineBaseConfig struct {
 // NodeConfig is the response from GET /api/v2/server/config.
 type NodeConfig struct {
 	NodeID          int                    `json:"node_id,omitempty"`
+	Enabled         *bool                  `json:"enabled,omitempty"`
 	Protocol        string                 `json:"protocol"`
 	ListenIP        string                 `json:"listen_ip"`
 	ServerPort      int                    `json:"server_port"`
@@ -84,6 +85,12 @@ type NodeConfig struct {
 	TLSSettings map[string]interface{} `json:"tls_settings,omitempty"`
 
 	AcceptProxyProtocol bool `json:"accept_proxy_protocol,omitempty"`
+}
+
+// Standalone Xboard configurations normally omit enabled. Only an explicit
+// false is a stop signal.
+func (n *NodeConfig) Disabled() bool {
+	return n != nil && n.Enabled != nil && !*n.Enabled
 }
 
 // OutboundConfig defines a custom outbound from the panel.

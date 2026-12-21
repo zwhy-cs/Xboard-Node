@@ -312,11 +312,19 @@ func TestXrayCloseUserConnectionsInterruptsDispatcher(t *testing.T) {
 	x.limitDispatcher = ld
 	x.protocol = "shadowsocks"
 	x.nodeConfig = &model.NodeSpec{Protocol: "shadowsocks", Cipher: "aes-128-gcm"}
-	x.updateDispatcherLimits([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
+	old := model.UserSpec{ID: 1, UUID: "old-uuid"}
+	x.updateDispatcherLimits([]model.UserSpec{old})
+	user, err := toMemoryUser(x.protocol, x.nodeConfig, old)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	r := &interruptTrackingReader{}
 	w := &interruptTrackingWriter{}
-	ld.trackLink(&transport.Link{Reader: r, Writer: w}, userEmail(1), "1.2.3.4", true, nil, context.Background())
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{User: user})
+	if _, err := ld.trackLink(&transport.Link{Reader: r, Writer: w}, user.Email, "1.2.3.4", true, nil, ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := x.CloseUserConnections(context.Background(), "old-uuid"); err != nil {
 		t.Fatalf("CloseUserConnections() error = %v", err)
@@ -934,7 +942,10 @@ func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
 			// Simulate an active connection for user@1 before subscription reset.
 			r := &interruptTrackingReader{}
 			w := &interruptTrackingWriter{}
-			ld.trackLink(&transport.Link{Reader: r, Writer: w}, userEmail(1), "1.2.3.4", true, nil, context.Background())
+			ctx := session.ContextWithInbound(t.Context(), &session.Inbound{User: oldMU})
+			if _, err := ld.trackLink(&transport.Link{Reader: r, Writer: w}, oldMU.Email, "1.2.3.4", true, nil, ctx); err != nil {
+				t.Fatal(err)
+			}
 
 			// Rotate UUID via real xray UserManager (AddUsers delta path used by Xboard resetSecurity).
 			added, err := x.AddUsers(rotatedUsers)

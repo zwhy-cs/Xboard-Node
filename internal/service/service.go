@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,6 +22,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
@@ -73,6 +75,7 @@ type Service struct {
 	wsUsersSeq       uint64                         // monotonic counter bumped on WS user updates
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
+	revoked          <-chan error
 
 	// metricsMu: lastUsers, lastConfig, wsClient, wsDisconnectAt (buildMetrics vs main loop).
 	metricsMu sync.RWMutex
@@ -153,12 +156,28 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	err := s.run(ctx)
+	if s.cfg.IsMachineMode() {
+		// Only a fresh machine discovery may restart a removed node.
+		return err
+	}
+	return controlplane.RetryRevoked(ctx, err, time.Duration(s.pullInterval)*time.Second, func() error {
+		return New(s.cfg).run(ctx)
+	})
+}
+
+func (s *Service) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if s.resyncTriggerCh == nil {
 		s.resyncTriggerCh = make(chan struct{}, 1)
 	}
 
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("initial setup: %w", err)
 	}
 	var stopKernelOnce sync.Once
@@ -196,7 +215,14 @@ func (s *Service) Run(ctx context.Context) error {
 
 	for {
 		select {
+		case err := <-s.revoked:
+			s.applyUserUpdate(ctx, nil, "")
+			return err
 		case <-ctx.Done():
+			if errors.Is(context.Cause(ctx), panel.ErrAccessRevoked) {
+				s.applyUserUpdate(ctx, nil, "")
+				return nil
+			}
 			// Stop kernel first so the listening port is released immediately,
 			// then send the final report with a bounded timeout so an
 			// unreachable panel never blocks shutdown or node replacement.
@@ -252,6 +278,10 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.revoked = bootstrap.Revoked
 
 	if s.cfg.Node.PushInterval == 0 && bootstrap.PushInterval > 0 {
 		s.pushInterval = bootstrap.PushInterval

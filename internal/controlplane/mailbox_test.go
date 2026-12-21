@@ -119,6 +119,17 @@ func TestNodeMailboxSeedBaselineEnablesDelta(t *testing.T) {
 	}
 }
 
+func TestNodeMailboxRemoveLastUser(t *testing.T) {
+	mb := NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "old"}}, nil)
+	mb.MarkReady()
+	mb.Apply(Event{Type: EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []model.UserSpec{{ID: 1}}})
+	state := mb.DrainIfReady()
+	if !state.HasUsers || state.Users == nil || len(state.Users) != 0 || state.NeedsReconcile {
+		t.Fatalf("last removal must deliver an explicit empty user list, got %+v", state)
+	}
+}
+
 func TestNodeMailboxDeltaFailedApplyNotifies(t *testing.T) {
 	mb := NewNodeMailbox()
 	mb.SeedBaseline([]model.UserSpec{{ID: 1, UUID: "u1"}}, nil)

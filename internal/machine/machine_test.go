@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,43 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/gorilla/websocket"
 )
+
+func TestDisabledMachineStopsAllNodes(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/server/machine/nodes":
+			if calls.Add(1) > 1 {
+				w.WriteHeader(403)
+				_, _ = w.Write([]byte(`{"message":"Machine not found or disabled"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"nodes":[{"id":1,"type":"shadowsocks"},{"id":2,"type":"shadowsocks"}]}`))
+		case "/api/v2/server/handshake":
+			_, _ = w.Write([]byte(`{"websocket":{"enabled":false}}`))
+		case "/api/v2/server/config":
+			_, _ = w.Write([]byte(`{"protocol":"shadowsocks","server_port":8388,"cipher":"aes-128-gcm"}`))
+		case "/api/v2/server/user":
+			_, _ = w.Write([]byte(`{"users":[]}`))
+		}
+	}))
+	defer ts.Close()
+	o := New(&config.Config{
+		Panel:   config.PanelConfig{URL: ts.URL},
+		Machine: &config.MachineConfig{MachineID: 1, Token: "token"},
+		Node:    config.NodeConfig{TrackInterval: 10, DeviceReportInterval: 30},
+		WS:      config.WSConfig{DiscoveryInterval: 60},
+	})
+	o.requestRediscover()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := o.run(ctx); !errors.Is(err, panel.ErrAccessRevoked) {
+		t.Fatalf("expected machine revocation, got %v", err)
+	}
+	if len(o.nodes) != 0 || len(o.mailboxes) != 0 || len(o.statuses) != 0 || o.getWS() != nil {
+		t.Fatal("disabled machine retained node registrations")
+	}
+}
 
 func newTestOrchestrator() *Orchestrator {
 	cfg := &config.Config{
@@ -119,8 +157,8 @@ func TestStopNodeCleansUpStatusChannelAndPreventsStaleRegistration(t *testing.T)
 	done := make(chan struct{})
 	cancelled := false
 	h := &nodeHandle{
-		cancel: func() {
-			cancelled = true
+		cancel: func(cause error) {
+			cancelled = errors.Is(cause, panel.ErrAccessRevoked)
 			close(done)
 		},
 		done:    done,

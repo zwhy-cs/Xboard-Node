@@ -3,6 +3,7 @@ package panel
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 )
 
 var (
+	ErrAccessRevoked = errors.New("panel revoked access")
+
 	trafficMapPool = sync.Pool{New: func() interface{} { return make(map[string][2]int64) }}
 	aliveMapPool   = sync.Pool{New: func() interface{} { return make(map[string][]string) }}
 	onlineMapPool  = sync.Pool{New: func() interface{} { return make(map[string]int) }}
@@ -33,6 +36,7 @@ type Client struct {
 	nodeID     int
 	machineID  int
 	httpClient *http.Client
+	revoked    chan error
 
 	mu            sync.Mutex
 	configETag    string
@@ -51,6 +55,7 @@ func NewClient(cfg config.PanelConfig) *Client {
 		token:     cfg.Token,
 		nodeID:    cfg.NodeID,
 		machineID: cfg.MachineID,
+		revoked:   make(chan error, 1),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -71,7 +76,21 @@ func (c *Client) ForNode(nodeID int) *Client {
 		nodeID:     nodeID,
 		machineID:  c.machineID,
 		httpClient: c.httpClient,
+		revoked:    make(chan error, 1),
 	}
+}
+
+// Revoked is scoped to one client lifetime. A late response from an old
+// session must never revoke a replacement node or its sibling nodes.
+func (c *Client) Revoked() <-chan error { return c.revoked }
+
+func (c *Client) Revoke(reason string) error {
+	err := fmt.Errorf("%w: %s", ErrAccessRevoked, reason)
+	select {
+	case c.revoked <- err:
+	default:
+	}
+	return err
 }
 
 func (c *Client) ResetConfigETag() {
@@ -104,11 +123,6 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
 	defer drainAndClose(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
-	}
 
 	var hs HandshakeResponse
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
@@ -241,11 +255,6 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
-	}
-
 	var raw map[string]interface{}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode raw config: %w", err)
@@ -254,6 +263,9 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	var cfg NodeConfig
 	if err := decodeWeakRaw(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("weak decode config: %w", err)
+	}
+	if cfg.Disabled() {
+		return nil, c.Revoke("node disabled")
 	}
 	if cfg.Protocol == "" {
 		return nil, fmt.Errorf("invalid config: missing protocol")
@@ -285,11 +297,6 @@ func (c *Client) GetUsers() ([]User, error) {
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
-	}
-
 	var usersResp UsersResponse
 	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
@@ -313,14 +320,12 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	}
 	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("machine nodes status %d: %s", resp.StatusCode, body)
-	}
-
 	var out MachineNodesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
+	}
+	if out.Nodes == nil {
+		return nil, fmt.Errorf("missing machine node list")
 	}
 	return &out, nil
 }
@@ -379,10 +384,6 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 	}
 	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
-	}
 	return nil
 }
 
@@ -420,14 +421,37 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		return nil, err
 	}
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		c.apiSuccess.Add(1)
-	} else {
+	if resp.StatusCode != http.StatusOK && !(method == http.MethodGet && resp.StatusCode == http.StatusNotModified) {
 		c.apiFailure.Add(1)
+		defer drainAndClose(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if c.accessRevoked(resp.StatusCode, body) {
+			return nil, c.Revoke(fmt.Sprintf("%s status %d", path, resp.StatusCode))
+		}
+		return nil, fmt.Errorf("%s status %d: %s", path, resp.StatusCode, body)
 	}
 
+	c.apiSuccess.Add(1)
 	nlog.Core().Debug("panel response", "method", method, "path", path, "status", resp.StatusCode)
 	return resp, nil
+}
+
+// Match Xboard's ServerV2 ApiException and MachineController abort() responses.
+// A generic 403 from a proxy, a timeout or a server error is not a revocation.
+func (c *Client) accessRevoked(code int, body []byte) bool {
+	var failure struct{ Status, Message string }
+	if json.Unmarshal(body, &failure) != nil {
+		return false
+	}
+	if c.machineID == 0 {
+		return code == http.StatusBadRequest && failure.Status == "fail" && failure.Message == "Server does not exist"
+	}
+	if code == http.StatusForbidden && failure.Status == "" && failure.Message == "Machine not found or disabled" {
+		return true
+	}
+	return failure.Status == "fail" && ((c.nodeID > 0 && code == http.StatusBadRequest && failure.Message == "Node not found on this machine") ||
+		(code == http.StatusUnauthorized && failure.Message == "Machine not found or invalid token") ||
+		(code == http.StatusForbidden && failure.Message == "Machine is disabled"))
 }
 
 func drainAndClose(body io.ReadCloser) {

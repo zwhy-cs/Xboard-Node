@@ -2,12 +2,45 @@ package panel
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 )
+
+func TestAccessRevocationIsExplicitAndScoped(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+		want bool
+	}{
+		{400, `{"status":"fail","message":"Node not found on this machine"}`, true},
+		{403, `{"status":"fail","message":"Machine is disabled"}`, true},
+		{401, `{"status":"fail","message":"Machine not found or invalid token"}`, true},
+		{403, `<html>Forbidden</html>`, false},
+		{403, `{"message":"Forbidden"}`, false},
+		{500, `{"status":"fail","message":"Machine is disabled"}`, false},
+		{400, `{"message":"Server does not exist"}`, false},
+	} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		machine := NewClient(config.PanelConfig{URL: ts.URL, MachineID: 1})
+		node := machine.ForNode(1)
+		replacement := machine.ForNode(1)
+		_, err := node.GetUsers()
+		ts.Close()
+		if err == nil || errors.Is(err, ErrAccessRevoked) != tc.want || (len(node.Revoked()) > 0) != tc.want {
+			t.Errorf("status %d body %s: err=%v, want revoked=%v", tc.code, tc.body, err, tc.want)
+		}
+		if len(machine.Revoked()) != 0 || len(replacement.Revoked()) != 0 {
+			t.Fatal("revocation escaped the original node session")
+		}
+	}
+}
 
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	ts := httptest.NewServer(handler)
@@ -17,6 +50,24 @@ func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 		NodeID: 1,
 	})
 	return ts, client
+}
+
+func TestExplicitDisabledConfig(t *testing.T) {
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"enabled":false}`))
+	})
+	defer ts.Close()
+	if _, err := client.GetConfig(); !errors.Is(err, ErrAccessRevoked) || len(client.Revoked()) != 1 {
+		t.Fatalf("disabled node was not revoked: %v", err)
+	}
+	var disabled bool
+	ws := NewWSClient("", "", 1, WSClientConfig{}, func(event WSEvent) {
+		disabled = event.Config.Disabled()
+	}, nil, nil)
+	ws.handleMessage(wsMessage{Event: WSEventSyncConfig, Data: []byte(`{"config":{"enabled":false}}`)})
+	if !disabled {
+		t.Fatal("WS dropped explicit disable without protocol settings")
+	}
 }
 
 func TestGetConfig_Success(t *testing.T) {

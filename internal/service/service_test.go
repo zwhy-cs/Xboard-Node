@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -10,8 +12,45 @@ import (
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	"golang.org/x/time/rate"
 )
+
+func TestDeletedStandaloneNodeRevokesUsersAndStops(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/server/handshake":
+			_, _ = w.Write([]byte(`{"websocket":{"enabled":false}}`))
+		case "/api/v2/server/config":
+			if r.Header.Get("If-None-Match") != "" {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"status":"fail","message":"Server does not exist","data":null,"error":null}`))
+				return
+			}
+			w.Header().Set("ETag", `"cfg"`)
+			_, _ = w.Write([]byte(`{"protocol":"shadowsocks","server_port":8388,"cipher":"aes-128-gcm"}`))
+		case "/api/v2/server/user":
+			_, _ = w.Write([]byte(`{"users":[{"id":1,"uuid":"old"}]}`))
+		}
+	}))
+	defer ts.Close()
+	s := New(&config.Config{
+		Panel: config.PanelConfig{URL: ts.URL, NodeID: 1},
+		Node:  config.NodeConfig{TrackInterval: 10, DeviceReportInterval: 30},
+		WS:    config.WSConfig{DiscoveryInterval: 60},
+	})
+	k := &fakeKernel{}
+	s.kernel = k
+	s.resyncTriggerCh <- struct{}{}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.run(ctx); !errors.Is(err, panel.ErrAccessRevoked) {
+		t.Fatalf("expected revocation after first poll, got %v", err)
+	}
+	if k.running || k.startCalls != 1 || k.updateCalls != 1 || len(s.lastUsers) != 0 {
+		t.Fatalf("deleted node retained authorization: kernel=%+v users=%v", k, s.lastUsers)
+	}
+}
 
 type fakeKernel struct {
 	running bool
@@ -44,7 +83,7 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) e
 	f.running = true
 	return nil
 }
-func (f *fakeKernel) Stop() { f.running = false }
+func (f *fakeKernel) Stop()           { f.running = false }
 func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	_, _ = nodeConfig, users

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/machine"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/service"
@@ -58,6 +59,10 @@ func main() {
 	}
 
 	config.InitLogger(instances[0].Log)
+
+	// REALITY dials its target with Go's resolver, outside Xray's outbound DNS.
+	net.DefaultResolver.PreferGo = true
+	net.DefaultResolver.Dial = xray.DialDNS
 
 	// Apply runtime memory tuning before anything else allocates.
 	applyRuntimeConfig(instances[0].Runtime)

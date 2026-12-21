@@ -36,7 +36,7 @@ func (p *MachinePanelControlPlane) Initial(
 	_ chan<- Event,
 	statuses chan<- StatusChange,
 ) (Bootstrap, error) {
-	bootstrap := Bootstrap{}
+	bootstrap := Bootstrap{Revoked: p.client.Revoked()}
 
 	configSnapshot, err := p.client.GetConfig()
 	if err != nil {

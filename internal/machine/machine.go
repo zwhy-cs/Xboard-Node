@@ -21,7 +21,7 @@ const defaultWSRediscoverAfter = 10 * time.Minute
 
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
 }
@@ -87,6 +87,15 @@ func New(cfg *config.Config) *Orchestrator {
 
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
+	err := o.run(ctx)
+	return controlplane.RetryRevoked(ctx, err, o.pullInterval, func() error {
+		return New(o.cfg).run(ctx)
+	})
+}
+
+func (o *Orchestrator) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	nodesResp, err := o.client.GetMachineNodes()
 	if err != nil {
 		return fmt.Errorf("initial node discovery: %w", err)
@@ -125,6 +134,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	for {
 		select {
+		case err := <-o.client.Revoked():
+			cancel(err)
+			o.stopAll()
+			return err
 		case <-ctx.Done():
 			o.stopAll()
 			return nil
@@ -158,7 +171,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) bool
 		return false
 	}
 
-	nodeCtx, cancel := context.WithCancel(ctx)
+	nodeCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
 	handle := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
@@ -196,6 +209,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) bool
 
 	go func() {
 		defer close(done)
+		defer cancel(nil)
 		defer o.cleanupExitedNode(mn.ID, handle)
 		if err := svc.Run(nodeCtx); err != nil {
 			nlog.Core().Error("machine node exited with error",
@@ -244,19 +258,12 @@ func (o *Orchestrator) stopNodes(nodeIDs []int) {
 		nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	}
 	for _, h := range handles {
-		h.cancel()
+		h.cancel(panel.ErrAccessRevoked)
 	}
 
-	var wg sync.WaitGroup
 	for _, h := range handles {
-		h := h
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-h.done
-		}()
+		<-h.done
 	}
-	wg.Wait()
 }
 
 func (o *Orchestrator) stopAll() {
@@ -269,7 +276,7 @@ func (o *Orchestrator) stopAll() {
 
 	for id, h := range handles {
 		nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", id))
-		h.cancel()
+		h.cancel(nil)
 	}
 	for _, h := range handles {
 		<-h.done

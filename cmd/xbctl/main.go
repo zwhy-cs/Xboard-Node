@@ -455,31 +455,15 @@ func runUninstall(args []string) error {
 		_ = exec.Command("systemctl", "reset-failed").Run()
 	}
 
-	// 4. Remove binaries, symlinks, and leftover temp/backup files (remove xbctl last).
-	for _, p := range []string{
-		defaultBinaryPath,
-		defaultBinaryPath + ".bak",
-		defaultBinaryPath + ".new",
-		"/usr/local/bin/.xboard-node.new",
-		"/usr/bin/xboard-node",
-		defaultCLIPath + ".bak",
-		defaultCLIPath + ".new",
-		"/usr/local/bin/.xbctl.new",
-		"/usr/bin/xbctl",
-	} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
-		}
-	}
-
-	// 5. Purge all config, credentials, instances, backups, certs, and runtime directories.
-	for _, d := range []string{
+	// 4. Purge all config, credentials, instances, backups, certs, and runtime directories.
+	dataDirs := []string{
 		defaultInstallRoot,
 		"/var/log/xboard-node",
 		"/var/lib/xboard-node",
 		"/var/cache/xboard-node",
 		"/run/xboard-node",
-	} {
+	}
+	for _, d := range dataDirs {
 		if !pathExists(d) {
 			continue
 		}
@@ -490,18 +474,30 @@ func runUninstall(args []string) error {
 		}
 	}
 
-	// 6. Remove xbctl itself last.
-	if err := os.Remove(defaultCLIPath); err != nil && !os.IsNotExist(err) {
-		warnings = append(warnings, fmt.Sprintf("remove %s: %v", defaultCLIPath, err))
+	// 5. Remove binaries, symlinks, and leftover temp/backup files (remove xbctl last).
+	binaryPaths := []string{
+		defaultBinaryPath,
+		defaultBinaryPath + ".bak",
+		defaultBinaryPath + ".new",
+		"/usr/local/bin/.xboard-node.new",
+		"/usr/bin/xboard-node",
+		defaultCLIPath + ".bak",
+		defaultCLIPath + ".new",
+		"/usr/local/bin/.xbctl.new",
+		"/usr/bin/xbctl",
+		defaultCLIPath,
 	}
 	if cleanSelf := filepath.Clean(selfExecPath); selfExecPath != "" && cleanSelf != defaultCLIPath && filepath.Base(cleanSelf) == "xbctl" && filepath.IsAbs(cleanSelf) {
-		if err := os.Remove(cleanSelf); err != nil && !os.IsNotExist(err) {
-			warnings = append(warnings, fmt.Sprintf("remove %s: %v", cleanSelf, err))
+		binaryPaths = append(binaryPaths, cleanSelf)
+	}
+	for _, p := range binaryPaths {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
 		}
 	}
 
-	// 7. Verify zero residuals remain.
-	for _, r := range verifyUninstallClean(systemdBaseDirs) {
+	// 6. Verify the same paths we tried to remove.
+	for _, r := range verifyUninstallClean(systemdBaseDirs, append(binaryPaths, dataDirs...)) {
 		warnings = append(warnings, "residual: "+r)
 	}
 	if len(warnings) > 0 {
@@ -735,7 +731,7 @@ func collectSystemdCleanupTargets(baseDirs []string) (files []string, dirs []str
 	return files, dirs
 }
 
-func verifyUninstallClean(baseDirs []string) []string {
+func verifyUninstallClean(baseDirs, paths []string) []string {
 	var residuals []string
 	if pids := findXboardNodePIDs(); len(pids) > 0 {
 		strs := make([]string, len(pids))
@@ -755,10 +751,7 @@ func verifyUninstallClean(baseDirs []string) []string {
 			residuals = append(residuals, "systemd dir: "+d)
 		}
 	}
-	for _, p := range []string{
-		defaultBinaryPath, defaultCLIPath, "/usr/bin/xboard-node", "/usr/bin/xbctl",
-		defaultInstallRoot, "/var/log/xboard-node", "/var/lib/xboard-node", "/var/cache/xboard-node", "/run/xboard-node",
-	} {
+	for _, p := range paths {
 		if pathExists(p) {
 			residuals = append(residuals, "path: "+p)
 		}

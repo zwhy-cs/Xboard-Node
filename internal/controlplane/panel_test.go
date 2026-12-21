@@ -2,15 +2,40 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	panelapi "github.com/cedar2025/xboard-node/internal/panel"
 )
+
+func TestRetryRevokedWaitsForReauthorization(t *testing.T) {
+	transient := errors.New("panel temporarily unavailable")
+	attempts := 0
+	restart := func() error {
+		attempts++
+		if attempts == 1 {
+			return transient
+		}
+		return nil
+	}
+	if err := RetryRevoked(t.Context(), transient, time.Millisecond, restart); err != transient || attempts != 0 {
+		t.Fatalf("ordinary startup failure entered suspension: %v", err)
+	}
+	if err := RetryRevoked(t.Context(), panelapi.ErrAccessRevoked, time.Millisecond, restart); err != nil || attempts != 2 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := RetryRevoked(ctx, panelapi.ErrAccessRevoked, time.Minute, restart); err != nil || attempts != 2 {
+		t.Fatalf("cancelled instance restarted: attempts=%d err=%v", attempts, err)
+	}
+}
 
 func TestPanelControlPlaneInitialRejectsInvalidCustomOutbounds(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"custom_outbounds":[{"tag":"proxy","protocol":"socks","proxy_tag":"missing","settings":{"server":"2.2.2.2","server_port":1080}}]}`)

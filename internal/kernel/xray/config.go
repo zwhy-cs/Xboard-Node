@@ -16,14 +16,16 @@ type M = map[string]interface{}
 
 const fixedXrayLogLevel = "warning"
 
+const (
+	primaryDNS   = "8.8.8.8"
+	secondaryDNS = "8.8.4.4"
+)
+
 // fixedDNSConfig returns the enforced IPv4-only DNS configuration using
 // 8.8.8.8 and 8.8.4.4 directly.
 func fixedDNSConfig() M {
 	return M{
-		"servers": []string{
-			"8.8.8.8",
-			"8.8.4.4",
-		},
+		"servers":       []string{primaryDNS, secondaryDNS},
 		"queryStrategy": "UseIPv4",
 	}
 }

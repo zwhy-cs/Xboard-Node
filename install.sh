@@ -481,16 +481,17 @@ terminate_processes() {
     while [ "$i" -lt 20 ] && [ -n "$(find_xboard_pids)" ]; do sleep 0.1; i=$((i + 1)); done
 }
 
-systemd_scan_dirs() {
-    local base sub
+systemd_cleanup_targets() {
+    local base dir entry
     for base in /etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
-        [ -d "$base" ] || continue
-        echo "$base"
-        for sub in "${base}"/*.wants "${base}"/*.requires; do
-            if [ -d "$sub" ]; then echo "$sub"; fi
+        for dir in "$base" "$base"/*.wants "$base"/*.requires; do
+            [ -d "$dir" ] || continue
+            for entry in "$dir"/xboard-node*.service{,.d,.bak,.new} "$dir"/.xboard-node*.service.tmp-*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                printf '%s\0' "$entry"
+            done
         done
     done
-    return 0
 }
 
 perform_uninstall() {
@@ -527,17 +528,14 @@ perform_uninstall() {
     terminate_processes
 
     # 3. Remove systemd unit files, drop-ins, wants/requires symlinks, and temp files.
-    local dir entry
-    while IFS= read -r dir; do
-        for entry in "${dir}"/xboard-node*.service "${dir}"/xboard-node*.service.bak "${dir}"/xboard-node*.service.new "${dir}"/.xboard-node*.service.tmp-*; do
-            [ -e "$entry" ] || [ -L "$entry" ] && rm -f "$entry" 2>/dev/null || true
-        done
-        for entry in "${dir}"/xboard-node*.service.d; do
-            if [ -L "$entry" ]; then rm -f "$entry" 2>/dev/null || true
-            elif [ -e "$entry" ]; then rm -rf "$entry" 2>/dev/null || true
-            fi
-        done
-    done < <(systemd_scan_dirs)
+    local entry remove_failed=0
+    while IFS= read -r -d '' entry; do
+        if [[ "$entry" == *.service.d && ! -L "$entry" ]]; then
+            rm -rf -- "$entry" || remove_failed=1
+        else
+            rm -f -- "$entry" || remove_failed=1
+        fi
+    done < <(systemd_cleanup_targets)
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -545,14 +543,17 @@ perform_uninstall() {
     fi
 
     # 4. Remove binaries, symlinks, and data directories.
-    rm -f "$BINARY_PATH" "${BINARY_PATH}.bak" "${BINARY_PATH}.new" "/usr/local/bin/.xboard-node.new" "/usr/bin/xboard-node" \
-          "$CLI_PATH" "${CLI_PATH}.bak" "${CLI_PATH}.new" "/usr/local/bin/.xbctl.new" "/usr/bin/xbctl" 2>/dev/null || true
+    local binary_paths=(
+        "$BINARY_PATH" "${BINARY_PATH}.bak" "${BINARY_PATH}.new" "/usr/local/bin/.xboard-node.new" "/usr/bin/xboard-node"
+        "$CLI_PATH" "${CLI_PATH}.bak" "${CLI_PATH}.new" "/usr/local/bin/.xbctl.new" "/usr/bin/xbctl"
+    )
+    local data_dirs=("$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}")
+    rm -f -- "${binary_paths[@]}" || remove_failed=1
 
     local p
-    for p in "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}"; do
+    for p in "${data_dirs[@]}"; do
         if [ -e "$p" ] || [ -L "$p" ]; then
-            rm -rf "$p"
-            log_info "Removed ${p}"
+            if rm -rf -- "$p"; then log_info "Removed ${p}"; else remove_failed=1; fi
         fi
     done
 
@@ -563,22 +564,18 @@ perform_uninstall() {
     if [ -n "$rem_pids" ]; then
         residuals+=("running xboard-node process(es): ${rem_pids//$'\n'/,}")
     fi
-    while IFS= read -r dir; do
-        for entry in "${dir}"/xboard-node*.service "${dir}"/xboard-node*.service.d; do
-            if [ -e "$entry" ] || [ -L "$entry" ]; then
-                residuals+=("systemd artifact: ${entry}")
-            fi
-        done
-    done < <(systemd_scan_dirs)
-    for p in "$BINARY_PATH" "$CLI_PATH" "/usr/bin/xboard-node" "/usr/bin/xbctl" "$INSTALL_ROOT" "/var/log/${APP_NAME}" "/var/lib/${APP_NAME}" "/var/cache/${APP_NAME}" "/run/${APP_NAME}"; do
+    while IFS= read -r -d '' entry; do
+        residuals+=("systemd artifact: ${entry}")
+    done < <(systemd_cleanup_targets)
+    for p in "${binary_paths[@]}" "${data_dirs[@]}"; do
         if [ -e "$p" ] || [ -L "$p" ]; then
             residuals+=("path: ${p}")
         fi
     done
 
-    if [ "${#residuals[@]}" -gt 0 ]; then
-        log_error "Uninstall incomplete; residuals detected:"
-        printf '  - %s\n' "${residuals[@]}"
+    if [ "$remove_failed" -ne 0 ] || [ "${#residuals[@]}" -gt 0 ]; then
+        log_error "Uninstall incomplete; removal errors or residuals detected"
+        if [ "${#residuals[@]}" -gt 0 ]; then printf '  - %s\n' "${residuals[@]}"; fi
         exit 1
     fi
     log_info "Uninstall complete (no residuals remaining)"

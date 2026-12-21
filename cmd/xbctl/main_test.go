@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -187,6 +188,32 @@ func TestCollectSystemdCleanupTargets(t *testing.T) {
 	for _, f := range files {
 		if strings.Contains(f, "unrelated.service") {
 			t.Fatalf("unrelated unit must never be included: %s", f)
+		}
+	}
+}
+
+func TestVerifyUninstallCleanReportsBackupsAndTempFiles(t *testing.T) {
+	base := t.TempDir()
+	var paths, want []string
+	for _, name := range []string{
+		"xboard-node.service.bak", "xboard-node@1.service.new", ".xboard-node.service.tmp-123",
+		"xboard-node.bak", "xbctl.new", ".xbctl.new",
+	} {
+		p := filepath.Join(base, name)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(name, ".service") {
+			want = append(want, "systemd file: "+p)
+		} else {
+			paths = append(paths, p)
+			want = append(want, "path: "+p)
+		}
+	}
+	got := verifyUninstallClean([]string{base}, paths)
+	for _, item := range want {
+		if !slices.Contains(got, item) {
+			t.Errorf("missing %q in residuals %v", item, got)
 		}
 	}
 }

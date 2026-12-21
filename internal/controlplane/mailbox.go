@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -254,14 +255,11 @@ func applyUserDelta(users *[]model.UserSpec, action string, delta []model.UserSp
 		for _, user := range delta {
 			removeIDs[user.ID] = struct{}{}
 		}
-		filtered := current[:0]
-		for _, user := range current {
-			if _, ok := removeIDs[user.ID]; ok {
-				continue
-			}
-			filtered = append(filtered, user)
-		}
-		current = append([]model.UserSpec(nil), filtered...)
+		// Preserve a non-nil empty snapshot. nil means "no user update".
+		current = slices.DeleteFunc(current, func(user model.UserSpec) bool {
+			_, remove := removeIDs[user.ID]
+			return remove
+		})
 	default:
 		return false
 	}

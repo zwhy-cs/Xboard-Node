@@ -365,7 +365,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode config payload", "error", err)
 			return
 		}
-		if p.Config.Protocol == "" {
+		if p.Config.Protocol == "" && !p.Config.Disabled() {
 			nlog.Core().Warn("ws: config payload missing protocol")
 			return
 		}
