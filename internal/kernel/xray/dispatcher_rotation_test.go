@@ -7,7 +7,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"golang.org/x/time/rate"
 )
 
@@ -54,7 +53,7 @@ func TestLimitDispatcher_RotationDuringDispatch(t *testing.T) {
 				})
 				dest := net.TCPDestination(net.LocalHostIP, 443)
 				if nc.Protocol == "vless" {
-					return d.DispatchLink(ctx, dest, &transport.Link{Reader: nopReader{}, Writer: buf.Discard})
+					return d.DispatchLink(ctx, dest, &buf.Link{Reader: nopReader{}, Writer: buf.Discard})
 				}
 				_, err = d.Dispatch(ctx, dest)
 				return err

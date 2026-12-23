@@ -1,15 +1,14 @@
 package xray
 
 import (
-	"context"
 	"io"
 	stdlog "log"
 	"os"
-	"reflect"
 	"sync"
 	"sync/atomic"
 
 	appLog "github.com/xtls/xray-core/app/log"
+	"github.com/xtls/xray-core/common"
 	xrayLog "github.com/xtls/xray-core/common/log"
 )
 
@@ -30,9 +29,9 @@ type xrayLogInstanceConfig struct {
 // closes the failed candidate instance, upstream behavior would permanently
 // silence xray logs for all remaining live instances.
 //
-// managedXrayLogger intercepts (*appLog.Config)(nil) creation so every instance
-// registers and deregisters only its own entry while keeping the shared handler
-// active and writing in xray's native "YYYY/MM/DD HH:MM:SS.uuuuuu" format.
+// managedXrayLogger attaches a common.Runnable to each xray instance so every
+// instance registers and deregisters only its own entry while keeping the shared
+// handler active and writing in xray's native "YYYY/MM/DD HH:MM:SS.uuuuuu" format.
 type managedXrayLogger struct {
 	mu        sync.Mutex
 	instances map[uint64]xrayLogInstanceConfig
@@ -66,12 +65,9 @@ var processXrayLogger = newManagedXrayLogger(os.Stdout)
 
 func init() {
 	xrayLog.RegisterHandler(processXrayLogger)
-	logConfigType := reflect.TypeOf((*appLog.Config)(nil))
-	typeCreatorRegistry[logConfigType] = managedXrayLogFactory
 }
 
-func managedXrayLogFactory(_ context.Context, cfg interface{}) (interface{}, error) {
-	logCfg, _ := cfg.(*appLog.Config)
+func newManagedXrayLogComponent(logCfg *appLog.Config) *managedXrayLogFeature {
 	entry := xrayLogInstanceConfig{
 		errorSeverity: xrayLog.Severity_Warning,
 		errorEnabled:  true,
@@ -93,7 +89,7 @@ func managedXrayLogFactory(_ context.Context, cfg interface{}) (interface{}, err
 		id:      id,
 		manager: processXrayLogger,
 		cfg:     entry,
-	}, nil
+	}
 }
 
 func (l *managedXrayLogger) register(cfg xrayLogInstanceConfig) uint64 {
@@ -203,16 +199,14 @@ func (l *managedXrayLogger) Severity() xrayLog.Severity {
 
 var _ xrayLog.SeverityLogger = (*managedXrayLogger)(nil)
 
-// managedXrayLogFeature implements xray's features.Feature for (*appLog.Instance)(nil).
+// managedXrayLogFeature implements xray's common.Runnable for per-instance log lifecycle.
 type managedXrayLogFeature struct {
 	id      uint64
 	manager *managedXrayLogger
 	cfg     xrayLogInstanceConfig
 }
 
-func (*managedXrayLogFeature) Type() interface{} {
-	return (*appLog.Instance)(nil)
-}
+var _ common.Runnable = (*managedXrayLogFeature)(nil)
 
 func (f *managedXrayLogFeature) Start() error {
 	f.manager.mu.Lock()

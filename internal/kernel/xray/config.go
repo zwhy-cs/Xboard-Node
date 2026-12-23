@@ -121,7 +121,16 @@ func buildConfigValidated(nc *model.NodeSpec, users []model.UserSpec) (M, error)
 	tags["direct"] = true
 
 	if !tags["block"] {
-		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
+		outbounds = append(outbounds, M{
+			"protocol": "freedom",
+			"tag":      "block",
+			"settings": M{
+				"firewall": []M{{
+					"action":   "block",
+					"logLevel": "none",
+				}},
+			},
+		})
 	}
 
 	routingCfg := buildRouting(nc.Routes, nc.CustomRoutes)

@@ -11,12 +11,11 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
 )
 
@@ -34,13 +33,10 @@ type mockInnerDispatcher struct {
 	dispatchLinkCalled atomic.Bool
 }
 
-func (m *mockInnerDispatcher) Type() interface{} { return nil }
-func (m *mockInnerDispatcher) Start() error      { return nil }
-func (m *mockInnerDispatcher) Close() error      { return nil }
-func (m *mockInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*transport.Link, error) {
-	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+func (m *mockInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*buf.Link, error) {
+	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
 }
-func (m *mockInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (m *mockInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	m.dispatchLinkCalled.Store(true)
 	return nil
 }
@@ -215,7 +211,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
-	link := &transport.Link{Reader: origReader, Writer: origWriter}
+	link := &buf.Link{Reader: origReader, Writer: origWriter}
 
 	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
 
@@ -235,7 +231,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 		t.Fatal("first connection should be allowed")
 	}
 
-	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
 	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
 
 	if got := ld.connCount.Load(); got != 1 {
@@ -258,11 +254,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 
 func TestLimitDispatcher_DispatchPreservesPipeReaderWhenRateLimited(t *testing.T) {
 	inner := &mockInnerDispatcher{}
-	ld := &LimitDispatcher{
-		inner:      inner,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
-	}
+	ld := newLimitDispatcher(inner)
 	email := userEmail(1)
 	ld.UpdateLimitsWithUUID(
 		map[string]int{email: 1},
@@ -348,7 +340,7 @@ func TestLimitDispatcher_CloseUserInterruptsActiveConnections(t *testing.T) {
 
 	r := &interruptTrackingReader{}
 	w := &interruptTrackingWriter{}
-	link := &transport.Link{Reader: r, Writer: w}
+	link := &buf.Link{Reader: r, Writer: w}
 	ld.trackLink(link, email, "1.1.1.1", true, nil, context.Background())
 
 	if got := ld.connCount.Load(); got != 1 {
@@ -448,13 +440,10 @@ type blockingInnerDispatcher struct {
 	started      chan struct{}
 }
 
-func (b *blockingInnerDispatcher) Type() interface{} { return nil }
-func (b *blockingInnerDispatcher) Start() error      { return nil }
-func (b *blockingInnerDispatcher) Close() error      { return nil }
-func (b *blockingInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*transport.Link, error) {
-	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+func (b *blockingInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*buf.Link, error) {
+	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
 }
-func (b *blockingInnerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+func (b *blockingInnerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *buf.Link) error {
 	select {
 	case b.started <- struct{}{}:
 	default:
@@ -478,7 +467,7 @@ func TestLimitDispatcher_CloseUserClosesInboundConnAndCancelsRateLimitedDispatch
 		}))
 		defer cancel()
 
-		link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+		link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
 		ld.trackLinkWithCancel(link, email, "1.2.3.4", true, nil, ctx, cancel)
 
 		if closed := ld.CloseUser(email); closed != 1 {
@@ -494,11 +483,7 @@ func TestLimitDispatcher_CloseUserClosesInboundConnAndCancelsRateLimitedDispatch
 
 	t.Run("dispatchRateLimited cancels child ctx and closes si.Conn on CloseUser", func(t *testing.T) {
 		inner := &blockingInnerDispatcher{started: make(chan struct{}, 1)}
-		ld := &LimitDispatcher{
-			inner:      inner,
-			innerDisp:  inner,
-			limitedIPs: make(map[string]map[string]int),
-		}
+		ld := newLimitDispatcher(inner)
 		email := userEmail(1)
 		ld.UpdateLimitsWithUUID(
 			map[string]int{email: 1},
@@ -593,27 +578,19 @@ type captureCtxInnerDispatcher struct {
 	dispatched  context.Context
 }
 
-func (c *captureCtxInnerDispatcher) Type() interface{} { return nil }
-func (c *captureCtxInnerDispatcher) Start() error      { return nil }
-func (c *captureCtxInnerDispatcher) Close() error      { return nil }
-func (c *captureCtxInnerDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
+func (c *captureCtxInnerDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*buf.Link, error) {
 	c.mu.Lock()
 	c.dispatched = ctx
 	c.mu.Unlock()
-	return &transport.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
 }
-func (c *captureCtxInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, _ *transport.Link) error {
+func (c *captureCtxInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, _ *buf.Link) error {
 	return nil
 }
 
 func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *testing.T) {
 	inner := &captureCtxInnerDispatcher{}
-	ld := &LimitDispatcher{
-		inner:       inner,
-		innerDisp:   inner,
-		limitedIPs:  make(map[string]map[string]int),
-		activeConns: make(map[string]map[uint64]func()),
-	}
+	ld := newLimitDispatcher(inner)
 	email := userEmail(1)
 	ld.UpdateLimitsWithUUID(
 		map[string]int{email: 1},
@@ -672,14 +649,14 @@ func TestLimitDispatcher_CloseAllAndResetConnsInterruptAllActiveConnections(t *t
 			User:   &protocol.MemoryUser{Email: userEmail(1)},
 			Conn:   c1,
 		}))
-		ld.trackLinkWithCancel(&transport.Link{Reader: r1, Writer: w1}, userEmail(1), "1.1.1.1", true, nil, ctx1, cancel1)
+		ld.trackLinkWithCancel(&buf.Link{Reader: r1, Writer: w1}, userEmail(1), "1.1.1.1", true, nil, ctx1, cancel1)
 
 		r2, w2 := &interruptTrackingReader{}, &interruptTrackingWriter{}
 		ctx2, cancel2 := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
 			Source: net.UDPDestination(net.ParseAddress("2.2.2.2"), 10002),
 			User:   &protocol.MemoryUser{Email: userEmail(2)},
 		}))
-		ld.trackLinkWithCancel(&transport.Link{Reader: r2, Writer: w2}, userEmail(2), "2.2.2.2", false, nil, ctx2, cancel2)
+		ld.trackLinkWithCancel(&buf.Link{Reader: r2, Writer: w2}, userEmail(2), "2.2.2.2", false, nil, ctx2, cancel2)
 
 		if closed := ld.CloseAll(); closed != 2 {
 			t.Fatalf("CloseAll() = %d, want 2", closed)
@@ -708,7 +685,7 @@ func TestLimitDispatcher_CloseAllAndResetConnsInterruptAllActiveConnections(t *t
 			User:   &protocol.MemoryUser{Email: userEmail(3)},
 			Conn:   c,
 		}))
-		ld.trackLinkWithCancel(&transport.Link{Reader: r, Writer: w}, userEmail(3), "3.3.3.3", true, nil, ctx, cancel)
+		ld.trackLinkWithCancel(&buf.Link{Reader: r, Writer: w}, userEmail(3), "3.3.3.3", true, nil, ctx, cancel)
 
 		ld.ResetConns()
 

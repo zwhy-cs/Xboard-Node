@@ -157,7 +157,7 @@ func TestBuildConfig_OutboundProxyTagUsesDialerProxy(t *testing.T) {
 			{
 				Tag:      "relay",
 				Protocol: "socks",
-				Settings: map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": 1080}}},
+				Settings: map[string]any{"address": "127.0.0.1", "port": 1080},
 				ProxyTag: "direct",
 			},
 		},
@@ -564,7 +564,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 		t.Fatalf("expected no streamSettings for plain shadowsocks without proxy_protocol, got %v", ib["streamSettings"])
 	}
 
-	// Verify upstream xray-core v26.11.9 parses the generated SS2022 + Freedom ForceIPv4 config cleanly.
+	// Verify upstream xray-core v26.12.22 parses the generated SS2022 + Freedom ForceIPv4 config cleanly.
 	rawJSON, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal ss2022 config: %v", err)
@@ -835,7 +835,7 @@ func TestBuildConfig_DirectAlwaysFirstAndAllDomainOutboundsForceIPv4(t *testing.
 			{
 				Tag:      "warp",
 				Protocol: "socks",
-				Settings: map[string]any{"servers": []any{map[string]any{"address": "warp.example.com", "port": 1080}}},
+				Settings: map[string]any{"address": "warp.example.com", "port": 1080},
 			},
 			{
 				Tag:      "direct",
@@ -876,7 +876,7 @@ func TestBuildConfig_DirectAlwaysFirstAndAllDomainOutboundsForceIPv4(t *testing.
 		}
 	}
 
-	// Ensure Xray-core v26.11.9 parses the resulting config cleanly.
+	// Ensure Xray-core v26.12.22 parses the resulting config cleanly.
 	rawJSON, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

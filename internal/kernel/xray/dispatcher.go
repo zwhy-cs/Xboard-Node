@@ -4,64 +4,29 @@ import (
 	"context"
 	"errors"
 	"io"
-	"reflect"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
-	_ "unsafe"
 
-	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// Access xray's internal config creator registry so we can replace the
-// default dispatcher factory with ours. This runs AFTER xray's init()
-// functions because our package imports xray (dependency order guarantee).
-//
-//go:linkname typeCreatorRegistry github.com/xtls/xray-core/common.typeCreatorRegistry
-var typeCreatorRegistry map[reflect.Type]common.ConfigCreator
-
-var origDispatcherFactory common.ConfigCreator
-
-// globalLimitDispatcher is set when the factory creates a LimitDispatcher.
-// The Xray kernel reads it to configure limits and get connections.
-var globalLimitDispatcher atomic.Pointer[LimitDispatcher]
-
-func init() {
-	configType := reflect.TypeOf((*xrayDispatcher.Config)(nil))
-	origDispatcherFactory = typeCreatorRegistry[configType]
-	typeCreatorRegistry[configType] = limitDispatcherFactory
-}
-
-func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{}, error) {
-	orig, err := origDispatcherFactory(ctx, config)
-	if err != nil {
-		return nil, err
-	}
-	inner, ok := orig.(routing.Dispatcher)
-	if !ok {
-		return orig, nil
-	}
-	ld := &LimitDispatcher{
-		inner:       orig,
+func newLimitDispatcher(inner routing.Dispatcher) *LimitDispatcher {
+	return &LimitDispatcher{
 		innerDisp:   inner,
 		limitedIPs:  make(map[string]map[string]int),
 		activeConns: make(map[string]map[uint64]func()),
 	}
-	globalLimitDispatcher.Store(ld)
-	nlog.Core().Debug("xray: limit dispatcher installed")
-	return ld, nil
 }
 
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
@@ -78,8 +43,7 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 //     returns the raw *pipe.Reader to the caller (keeping mux/XUDP intact),
 //     and applies rate limiting to both directions via innerDisp.DispatchLink().
 type LimitDispatcher struct {
-	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
-	innerDisp routing.Dispatcher // same object, typed as Dispatcher
+	innerDisp routing.Dispatcher
 
 	// limitedUsers: users with device limit > 0, protected by mu.
 	// Needs deterministic IP ordering for kick decisions.
@@ -128,7 +92,7 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
-func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
@@ -167,7 +131,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	email, sourceIP string,
 	isTCP bool,
 	lim *rate.Limiter,
-) (*transport.Link, error) {
+) (*buf.Link, error) {
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	account, inboundConn := inboundDetails(ctx)
 
@@ -204,7 +168,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		return nil, err
 	}
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
 		Writer: &closeTrackingWriter{
 			Writer:  uplinkWriter,
@@ -214,7 +178,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 		},
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: &closeTrackingWriter{
 			Writer:  downlinkWriter,
@@ -234,7 +198,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 	return inboundLink, nil
 }
 
-func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
@@ -334,11 +298,11 @@ func inboundDetails(ctx context.Context) (protocol.Account, io.Closer) {
 // trackLink wraps link.Writer for connection lifecycle tracking (and optional
 // rate limiting) without touching link.Reader, keeping mux/XUDP compatible.
 // Returns the idempotent release callback.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) (func(), error) {
+func (d *LimitDispatcher) trackLink(link *buf.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context) (func(), error) {
 	return d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, nil)
 }
 
-func (d *LimitDispatcher) trackLinkWithCancel(link *transport.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) (func(), error) {
+func (d *LimitDispatcher) trackLinkWithCancel(link *buf.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) (func(), error) {
 	d.connCount.Add(1)
 	connID := d.nextConnID.Add(1)
 	origReader := link.Reader
@@ -461,23 +425,7 @@ func (d *LimitDispatcher) CloseUserByUUID(targetUUID string) int {
 	return closed
 }
 
-// ─── features.Feature (delegated) ───────────────────────────────────────────
-
-func (d *LimitDispatcher) Type() interface{} { return routing.DispatcherType() }
-
-func (d *LimitDispatcher) Start() error {
-	if s, ok := d.inner.(interface{ Start() error }); ok {
-		return s.Start()
-	}
-	return nil
-}
-
-func (d *LimitDispatcher) Close() error {
-	if c, ok := d.inner.(interface{ Close() error }); ok {
-		return c.Close()
-	}
-	return nil
-}
+var _ routing.Dispatcher = (*LimitDispatcher)(nil)
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 

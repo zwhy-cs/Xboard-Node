@@ -45,9 +45,9 @@ func mustBuildXrayInstance(t *testing.T, logLevel string, port int) *xrayCore.In
 	if err != nil {
 		t.Fatalf("serial.LoadJSONConfig: %v", err)
 	}
-	inst, err := xrayCore.New(pbCfg)
+	inst, _, err := newXrayInstance(pbCfg)
 	if err != nil {
-		t.Fatalf("xrayCore.New: %v", err)
+		t.Fatalf("newXrayInstance: %v", err)
 	}
 	return inst
 }

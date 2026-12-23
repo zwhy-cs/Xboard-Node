@@ -14,20 +14,19 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	xrayCore "github.com/xtls/xray-core/core"
-	xraystats "github.com/xtls/xray-core/features/stats"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"golang.org/x/time/rate"
 )
 
-func newStatsManager(t *testing.T) xraystats.Manager {
+func newStatsManager(t *testing.T) *appstats.Instance {
 	t.Helper()
 	mgr, err := appstats.NewManager(context.Background(), &appstats.Config{})
 	if err != nil {
@@ -36,7 +35,7 @@ func newStatsManager(t *testing.T) xraystats.Manager {
 	return mgr
 }
 
-func mustRegisterCounter(t *testing.T, mgr xraystats.Manager, name string) xraystats.Counter {
+func mustRegisterCounter(t *testing.T, mgr *appstats.Instance, name string) appstats.Counter {
 	t.Helper()
 	counter, err := mgr.RegisterCounter(name)
 	if err != nil {
@@ -49,13 +48,11 @@ func counterName(userID int, direction string) string {
 	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
 }
 
-func newStatsBackedXray(t *testing.T, proto string, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {
+func newStatsBackedXray(t *testing.T, proto string, users []model.UserSpec, ld *LimitDispatcher) (*Xray, *appstats.Instance) {
 	t.Helper()
 	mgr := newStatsManager(t)
-	inst := new(xrayCore.Instance)
-	if err := inst.AddFeature(mgr); err != nil {
-		t.Fatalf("Instance.AddFeature(stats) error = %v", err)
-	}
+	inst := xruntime.NewInstance(context.Background())
+	inst.Stats = mgr
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.limitDispatcher = ld
@@ -254,7 +251,7 @@ func TestXrayToMemoryUserSS2022AndVLESS(t *testing.T) {
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcher(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
-	x.instance = new(xrayCore.Instance)
+	x.instance = xruntime.NewInstance(context.Background())
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
 
@@ -275,7 +272,7 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcher(t *testing.T) {
 
 func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = new(xrayCore.Instance)
+	x.instance = xruntime.NewInstance(context.Background())
 	ld := newTestDispatcher()
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
@@ -322,7 +319,7 @@ func TestXrayCloseUserConnectionsInterruptsDispatcher(t *testing.T) {
 	r := &interruptTrackingReader{}
 	w := &interruptTrackingWriter{}
 	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{User: user})
-	if _, err := ld.trackLink(&transport.Link{Reader: r, Writer: w}, user.Email, "1.2.3.4", true, nil, ctx); err != nil {
+	if _, err := ld.trackLink(&buf.Link{Reader: r, Writer: w}, user.Email, "1.2.3.4", true, nil, ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -408,7 +405,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("User user@1 not found.")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -439,7 +436,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("validator locked")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -472,7 +469,7 @@ func TestXrayAddUsersUUIDRotationFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{addErr: errors.New("User user@1 already exists.")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -510,7 +507,7 @@ func TestXrayUpdateUsersFallbackOnRemoveOrAddFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("internal failure")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "shadowsocks"
 		x.nodeConfig = nc
@@ -540,7 +537,7 @@ func TestXrayUpdateUsersFallbackOnRemoveOrAddFailure(t *testing.T) {
 		um := &stubUserManager{addErr: errors.New("duplicate")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "shadowsocks"
 		x.nodeConfig = nc
@@ -581,7 +578,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("User user@1 not found.")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -612,7 +609,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("validator error")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -642,7 +639,7 @@ func TestXrayRemoveUsersFallbackOnFailure(t *testing.T) {
 		um := &stubUserManager{removeErr: errors.New("validator error")}
 		rebuildCalled := false
 		x := New(config.KernelConfig{Type: "xray"})
-		x.instance = new(xrayCore.Instance)
+		x.instance = xruntime.NewInstance(context.Background())
 		x.limitDispatcher = newTestDispatcher()
 		x.protocol = "vless"
 		x.nodeConfig = nc
@@ -719,10 +716,8 @@ func TestXrayHarvestStatsPreservesTrafficAcrossInstanceSwap(t *testing.T) {
 	x.mu.Lock()
 	x.harvestStatsLocked(x.instance, x.users)
 	newMgr := newStatsManager(t)
-	newInst := new(xrayCore.Instance)
-	if err := newInst.AddFeature(newMgr); err != nil {
-		t.Fatalf("AddFeature: %v", err)
-	}
+	newInst := xruntime.NewInstance(context.Background())
+	newInst.Stats = newMgr
 	x.instance = newInst
 	x.mu.Unlock()
 
@@ -778,7 +773,7 @@ func TestXrayReloadDoesNotPolluteDispatcherOnInvalidConfig(t *testing.T) {
 
 	ld := newTestDispatcher()
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = new(xrayCore.Instance)
+	x.instance = xruntime.NewInstance(context.Background())
 	x.limitDispatcher = ld
 	x.protocol = "shadowsocks"
 	x.nodeConfig = oldNC
@@ -909,13 +904,9 @@ func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
 				t.Fatalf("serial.LoadJSONConfig: %v", err)
 			}
 
-			xrayCreationMu.Lock()
-			globalLimitDispatcher.Store(nil)
-			inst, err := xrayCore.New(pbCfg)
-			ld := globalLimitDispatcher.Swap(nil)
-			xrayCreationMu.Unlock()
+			inst, ld, err := newXrayInstance(pbCfg)
 			if err != nil {
-				t.Fatalf("xrayCore.New: %v", err)
+				t.Fatalf("newXrayInstance: %v", err)
 			}
 			defer inst.Close()
 
@@ -943,7 +934,7 @@ func TestXrayRealInstance_UserManagerUUIDRotation(t *testing.T) {
 			r := &interruptTrackingReader{}
 			w := &interruptTrackingWriter{}
 			ctx := session.ContextWithInbound(t.Context(), &session.Inbound{User: oldMU})
-			if _, err := ld.trackLink(&transport.Link{Reader: r, Writer: w}, oldMU.Email, "1.2.3.4", true, nil, ctx); err != nil {
+			if _, err := ld.trackLink(&buf.Link{Reader: r, Writer: w}, oldMU.Email, "1.2.3.4", true, nil, ctx); err != nil {
 				t.Fatal(err)
 			}
 
@@ -995,8 +986,8 @@ func TestCloseOldImmediateInterruptsActiveConnections(t *testing.T) {
 		User:   &protocol.MemoryUser{Email: userEmail(1)},
 		Conn:   c1,
 	})
-	ld.trackLink(&transport.Link{Reader: r1, Writer: w1}, userEmail(1), "10.0.0.1", true, nil, ctx1)
-	ld.trackLink(&transport.Link{Reader: r2, Writer: w2}, userEmail(2), "10.0.0.2", false, nil, context.Background())
+	ld.trackLink(&buf.Link{Reader: r1, Writer: w1}, userEmail(1), "10.0.0.1", true, nil, ctx1)
+	ld.trackLink(&buf.Link{Reader: r2, Writer: w2}, userEmail(2), "10.0.0.2", false, nil, context.Background())
 
 	closeOldImmediate(nil, ld)
 

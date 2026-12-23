@@ -11,19 +11,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	appLog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/common/protocol"
+	commonSerial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/vless"
 	"golang.org/x/time/rate"
-
-	_ "github.com/xtls/xray-core/main/distro/all"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -104,12 +102,8 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 		return err
 	}
 
-	// ── Phase 2: Create new instance (global lock for LD capture) ───────
-	xrayCreationMu.Lock()
-	globalLimitDispatcher.Store(nil)
-	inst, err := xrayCore.New(pbConfig)
-	ld := globalLimitDispatcher.Swap(nil)
-	xrayCreationMu.Unlock()
+	// ── Phase 2: Create new instance with managed logger & dispatcher ───
+	inst, ld, err := newXrayInstance(pbConfig)
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
 	}
@@ -210,11 +204,7 @@ func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec)
 	if err != nil {
 		return err
 	}
-	xrayCreationMu.Lock()
-	globalLimitDispatcher.Store(nil)
-	inst, err := xrayCore.New(pbConfig)
-	ld := globalLimitDispatcher.Swap(nil)
-	xrayCreationMu.Unlock()
+	inst, ld, err := newXrayInstance(pbConfig)
 	if err != nil {
 		return err
 	}
@@ -739,26 +729,16 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return x.userManagerOverride, nil
 	}
 
-	im := x.instance.GetFeature(inbound.ManagerType())
-	if im == nil {
+	if x.instance.Inbound == nil {
 		return nil, fmt.Errorf("inbound manager not available")
 	}
-	inboundMgr, ok := im.(inbound.Manager)
-	if !ok {
-		return nil, fmt.Errorf("inbound manager type assertion failed")
-	}
 
-	handler, err := inboundMgr.GetHandler(context.Background(), x.inboundTag)
+	handler, err := x.instance.Inbound.GetHandler(context.Background(), x.inboundTag)
 	if err != nil {
 		return nil, fmt.Errorf("get handler %q: %w", x.inboundTag, err)
 	}
 
-	gi, ok := handler.(xrayProxy.GetInbound)
-	if !ok {
-		return nil, fmt.Errorf("handler does not implement GetInbound")
-	}
-
-	um, ok := gi.GetInbound().(xrayProxy.UserManager)
+	um, ok := handler.Proxy.(xrayProxy.UserManager)
 	if !ok {
 		return nil, fmt.Errorf("protocol %q does not support UserManager", x.protocol)
 	}
@@ -929,17 +909,10 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 // harvestStatsLocked drains unread per-user counters from inst into x.cumTraffic.
 // Must be called with x.mu held.
 func (x *Xray) harvestStatsLocked(inst *xrayCore.Instance, users []model.UserSpec) {
-	if inst == nil {
+	if inst == nil || inst.Stats == nil {
 		return
 	}
-	sm := inst.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return
-	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
-		return
-	}
+	mgr := inst.Stats
 	if x.cumTraffic == nil {
 		x.cumTraffic = make(map[int][2]int64)
 	}
@@ -1038,10 +1011,52 @@ func applyDispatcherConfig(ld *LimitDispatcher, proto string, nc *model.NodeSpec
 	ld.UpdateLimitsWithAccounts(emailToUID, emailToUUID, validAccounts, deviceLimits, speedLimits)
 }
 
-// xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture
-// so concurrent multi-node startups cannot cross-assign each other's
-// LimitDispatcher.
-var xrayCreationMu sync.Mutex
+// newXrayInstance builds an xray-core v26.12+ Instance with our process-wide
+// multi-instance-safe logger and LimitDispatcher installed before any inbound
+// handler binds to inst.Dispatcher.
+func newXrayInstance(pbConfig *xrayCore.Config) (*xrayCore.Instance, *LimitDispatcher, error) {
+	inbounds := pbConfig.Inbound
+
+	logMsgType := commonSerial.GetMessageType((*appLog.Config)(nil))
+	var logCfg *appLog.Config
+	filteredApps := make([]*commonSerial.TypedMessage, 0, len(pbConfig.App))
+	for _, app := range pbConfig.App {
+		if app != nil && app.Type == logMsgType {
+			if raw, err := app.GetInstance(); err == nil {
+				logCfg, _ = raw.(*appLog.Config)
+			}
+			continue
+		}
+		filteredApps = append(filteredApps, app)
+	}
+	baseCfg := &xrayCore.Config{
+		Outbound:  pbConfig.Outbound,
+		App:       filteredApps,
+		Extension: pbConfig.Extension,
+	}
+
+	managedLog := newManagedXrayLogComponent(logCfg)
+	inst, err := xrayCore.New(baseCfg)
+	if err != nil {
+		_ = managedLog.Close()
+		return nil, nil, err
+	}
+	inst.AddComponents(managedLog)
+
+	var ld *LimitDispatcher
+	if inst.Dispatcher != nil {
+		ld = newLimitDispatcher(inst.Dispatcher)
+		inst.Dispatcher = ld
+	}
+
+	for _, inCfg := range inbounds {
+		if err := xrayCore.AddInboundHandler(inst, inCfg); err != nil {
+			_ = inst.Close()
+			return nil, nil, err
+		}
+	}
+	return inst, ld, nil
+}
 
 // xrayAssetEnvMu serialises XRAY_LOCATION_ASSET updates around serial.LoadJSONConfig.
 var xrayAssetEnvMu sync.Mutex

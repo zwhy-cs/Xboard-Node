@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 )
 
@@ -45,7 +44,7 @@ func TestXrayReloadRestoresListenerRulesAndCurrentUUID(t *testing.T) {
 	if err := x.Reload(&bad, users); err == nil || !x.IsRunning() || initial != x.instance {
 		t.Fatalf("expected failed bind with original instance still running, got %v", err)
 	}
-	if rules := initial.GetFeature(routing.RouterType()).(routing.Router).ListRule(); len(rules) != 0 {
+	if rules := initial.Router.ListRule(); len(rules) != 0 {
 		t.Fatalf("failed bind left new routes installed: %v", rules)
 	}
 	manager, err := x.getUserManager()
@@ -98,9 +97,10 @@ func TestXrayReloadShadowsocksTCP(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	spec := model.NodeSpec{
 		Protocol: "shadowsocks", Cipher: "aes-128-gcm", ListenIP: "127.0.0.1", ServerPort: freePort(),
+		Routes: []model.RouteRule{{Match: []string{"example.org"}, Action: "block"}},
 		// Xray blocks loopback by default. Permit only the local echo server for this test.
 		CustomOutbounds: []model.OutboundConfig{{Tag: "direct", Protocol: "freedom", Settings: M{
-			"finalRules": []M{{"action": "allow", "network": "tcp", "ip": []string{"127.0.0.1"}, "port": echoPort}},
+			"firewall": []M{{"action": "allow", "network": "tcp", "ip": []string{"127.0.0.1"}, "port": echoPort}},
 		}}},
 	}
 	users := []model.UserSpec{
@@ -146,34 +146,41 @@ func TestXrayReloadShadowsocksTCP(t *testing.T) {
 		return c, ping
 	}
 
-	old, ping := open(spec.ServerPort, users[0])
+	old, pingOld := open(spec.ServerPort, users[0])
 	routed := spec
-	routed.Routes = []model.RouteRule{{Match: []string{"example.org"}, Action: "block"}}
+	routed.Routes = []model.RouteRule{{Match: []string{"example.net"}, Action: "block"}}
 	check(x.Reload(&routed, users))
-	ping()
+	pingOld()
 	check(x.Reload(&spec, users))
-	ping()
+	pingOld()
 
 	next := spec
 	next.ServerPort = freePort()
 	check(x.Reload(&next, users))
-	ping()
+	// In xray-core v26.12+, removing an inbound closes connections owned by the
+	// old listener (#7545), while keeping the instance and accumulated stats intact.
+	check(old.SetReadDeadline(time.Now().Add(3 * time.Second)))
+	if _, err := old.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("old listener connection still open after port change: %v", err)
+	}
 	if c, err := dial(spec.ServerPort); err == nil {
 		c.Close()
 		t.Fatal("old port still accepts connections")
 	}
 
+	current, pingCurrent := open(next.ServerPort, users[0])
 	conflict := next
 	conflict.ServerPort = echoPort
 	if err := x.Reload(&conflict, users); err == nil {
 		t.Fatal("reload to occupied port succeeded")
 	}
-	ping()
-	current, _ := open(next.ServerPort, users[0])
+	// Probing the conflicting port before RemoveHandler keeps current alive.
+	pingCurrent()
+
 	traffic, _, count, err := x.GetUserTraffic(t.Context())
 	check(err)
-	// Six four-byte round trips on the two connections.
-	if count != 2 || traffic[1][0] < 24 || traffic[1][1] < 24 {
+	// Five four-byte round trips across old (3) and current (2) preserved on the same instance.
+	if count != 1 || traffic[1][0] < 20 || traffic[1][1] < 20 {
 		t.Fatalf("lost connection or traffic across reload: count=%d traffic=%v", count, traffic)
 	}
 
@@ -181,11 +188,9 @@ func TestXrayReloadShadowsocksTCP(t *testing.T) {
 	rotated := model.UserSpec{ID: 1, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"}
 	_, err = x.AddUsers([]model.UserSpec{rotated})
 	check(err)
-	for _, c := range []net.Conn{old, current} {
-		check(c.SetReadDeadline(time.Now().Add(3 * time.Second)))
-		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-			t.Fatalf("old credential still connected on %v: %v", c.RemoteAddr(), err)
-		}
+	check(current.SetReadDeadline(time.Now().Add(3 * time.Second)))
+	if _, err := current.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("old credential still connected on %v: %v", current.RemoteAddr(), err)
 	}
 	pingOther()
 	open(next.ServerPort, rotated)

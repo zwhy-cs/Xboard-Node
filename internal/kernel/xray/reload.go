@@ -1,17 +1,14 @@
 package xray
 
 import (
-	"context"
 	"fmt"
 	"slices"
 
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/serial"
 	xrayCore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,9 +39,9 @@ func (x *Xray) reloadLive(inst *xrayCore.Instance, old, next *model.NodeSpec, us
 	}
 	prevRules, rules := routingConfig(before), routingConfig(after)
 	rulesChanged := !proto.Equal(prevRules, rules)
-	r, _ := inst.GetFeature(routing.RouterType()).(routing.Router)
+	r := inst.Router
 	if rulesChanged {
-		if r == nil || prevRules == nil || rules == nil {
+		if r == nil || !r.Enabled() || prevRules == nil || rules == nil {
 			return x.Start(next, users)
 		}
 		if err := r.AddRule(rules, false); err != nil {
@@ -64,40 +61,47 @@ func (x *Xray) reloadLive(inst *xrayCore.Instance, old, next *model.NodeSpec, us
 	return err
 }
 
-type managedInbound interface {
-	inbound.Handler
-	proxy.GetInbound
-}
-
-// Manager.AddHandler starts its argument. A new port can be bound before
-// releasing the old one, while keeping the tag used by routing and UserManager.
-type startedInbound struct{ managedInbound }
-
-func (startedInbound) Start() error { return nil }
-
 func (x *Xray) replaceInbound(inst *xrayCore.Instance, prev, next *xrayCore.InboundHandlerConfig, newPort bool) error {
-	raw, err := xrayCore.CreateObject(inst, next)
+	if inst.Inbound == nil || inst.Dispatcher == nil {
+		return fmt.Errorf("inbound manager or dispatcher unavailable")
+	}
+
+	ctx := inst.Ctx
+	if newPort {
+		// Probe the new listener before removing the old one so port conflicts
+		// or invalid configs fail without disrupting the active listener.
+		probe, err := inbound.NewHandler(ctx, next, inst.Policy, inst.Stats, inst.Dispatcher, xrayCore.NewInboundProxy)
+		if err != nil {
+			return err
+		}
+		if err := probe.Start(); err != nil {
+			_ = probe.Close()
+			return err
+		}
+		_ = probe.Close()
+
+		if err := inst.Inbound.RemoveHandler(ctx, prev.Tag); err != nil {
+			return err
+		}
+		if err := xrayCore.AddInboundHandler(inst, next); err != nil {
+			if rollbackErr := xrayCore.AddInboundHandler(inst, prev); rollbackErr != nil {
+				x.Stop()
+				return fmt.Errorf("%w; restore listener: %v", err, rollbackErr)
+			}
+			return err
+		}
+		return nil
+	}
+
+	handler, err := inbound.NewHandler(ctx, next, inst.Policy, inst.Stats, inst.Dispatcher, xrayCore.NewInboundProxy)
 	if err != nil {
 		return err
 	}
-	handler, ok := raw.(managedInbound)
-	if !ok {
-		return fmt.Errorf("unsupported inbound handler %T", raw)
-	}
-	if newPort {
-		if err := handler.Start(); err != nil {
-			handler.Close()
-			return err
-		}
-		handler = startedInbound{handler}
-	}
-	ctx := context.Background()
-	manager := inst.GetFeature(inbound.ManagerType()).(inbound.Manager)
-	if err := manager.RemoveHandler(ctx, prev.Tag); err != nil {
-		handler.Close()
+	if err := inst.Inbound.RemoveHandler(ctx, prev.Tag); err != nil {
+		_ = handler.Close()
 		return err
 	}
-	if err := manager.AddHandler(ctx, handler); err != nil {
+	if err := inst.Inbound.AddHandler(ctx, handler); err != nil {
 		if rollbackErr := xrayCore.AddInboundHandler(inst, prev); rollbackErr != nil {
 			x.Stop()
 			return fmt.Errorf("%w; restore listener: %v", err, rollbackErr)
