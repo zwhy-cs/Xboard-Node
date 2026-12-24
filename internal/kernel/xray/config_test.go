@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	stdnet "net"
 	"sync"
 	"testing"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	appRouter "github.com/xtls/xray-core/app/router"
 	xrayLog "github.com/xtls/xray-core/common/log"
-	xrayCore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -510,12 +508,12 @@ func TestBuildConfig_FixedIPv4OnlyDNSAndFreedom(t *testing.T) {
 	}
 	servers, ok := dnsCfg["servers"].([]string)
 	if !ok || len(servers) != 2 ||
-		servers[0] != "8.8.8.8" ||
-		servers[1] != "8.8.4.4" {
-		t.Fatalf("dns.servers = %v, want [8.8.8.8 8.8.4.4]", dnsCfg["servers"])
+		servers[0] != "https+local://8.8.8.8/dns-query" ||
+		servers[1] != "https+local://8.8.4.4/dns-query" {
+		t.Fatalf("dns.servers = %v, want [https+local://8.8.8.8/dns-query https+local://8.8.4.4/dns-query]", dnsCfg["servers"])
 	}
 	if _, hasHosts := dnsCfg["hosts"]; hasHosts {
-		t.Fatalf("unexpected dns.hosts in plain IPv4 DNS config: %v", dnsCfg["hosts"])
+		t.Fatalf("unexpected dns.hosts in Google DoH DNS config: %v", dnsCfg["hosts"])
 	}
 
 	outbounds := cfg["outbounds"].([]M)
@@ -594,9 +592,9 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 	if !foundForceIPv4 {
 		t.Fatalf("direct freedom outbound not found in parsed xray config")
 	}
-	xrayInst, err := xrayCore.New(pbCfg)
+	xrayInst, _, err := newXrayInstance(pbCfg)
 	if err != nil {
-		t.Fatalf("xrayCore.New(ss2022) failed: %v", err)
+		t.Fatalf("newXrayInstance(ss2022) failed: %v", err)
 	}
 	_ = xrayInst.Close()
 
@@ -1008,8 +1006,8 @@ func TestBuildConfig_FixedDNSAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 				t.Fatalf("dns.QueryStrategy = %v, want USE_IP4", c.QueryStrategy)
 			}
 			if len(c.NameServer) != 2 ||
-				stdnet.IP(c.NameServer[0].Address.Address.GetIp()).String() != "8.8.8.8" ||
-				stdnet.IP(c.NameServer[1].Address.Address.GetIp()).String() != "8.8.4.4" {
+				c.NameServer[0].Address.Address.GetDomain() != "https+local://8.8.8.8/dns-query" ||
+				c.NameServer[1].Address.Address.GetDomain() != "https+local://8.8.4.4/dns-query" {
 				t.Fatalf("unexpected built DNS nameservers: %+v", c.NameServer)
 			}
 		case *appRouter.Config:
@@ -1034,9 +1032,9 @@ func TestBuildConfig_FixedDNSAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 		t.Fatalf("missing built xray apps: dns=%v router=%v log=%v", checkedDNS, checkedRouter, checkedLog)
 	}
 
-	xrayInst, err := xrayCore.New(pbCfg)
+	xrayInst, _, err := newXrayInstance(pbCfg)
 	if err != nil {
-		t.Fatalf("xrayCore.New(fixed DNS + UseIPv4) failed: %v", err)
+		t.Fatalf("newXrayInstance(fixed DNS + UseIPv4) failed: %v", err)
 	}
 	_ = xrayInst.Close()
 }

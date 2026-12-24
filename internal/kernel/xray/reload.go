@@ -44,7 +44,9 @@ func (x *Xray) reloadLive(inst *xrayCore.Instance, old, next *model.NodeSpec, us
 		if r == nil || !r.Enabled() || prevRules == nil || rules == nil {
 			return x.Start(next, users)
 		}
-		if err := r.AddRule(rules, false); err != nil {
+		if err := withAssetDir(x.cfg.GeoDataDir, func() error {
+			return r.AddRule(rules, false)
+		}); err != nil {
 			return fmt.Errorf("reload routes: %w", err)
 		}
 	}
@@ -53,7 +55,9 @@ func (x *Xray) reloadLive(inst *xrayCore.Instance, old, next *model.NodeSpec, us
 	}
 	err = x.replaceInbound(inst, before.Inbound[0], after.Inbound[0], old.ServerPort != next.ServerPort)
 	if err != nil && rulesChanged && x.IsRunning() {
-		if rollbackErr := r.AddRule(prevRules, false); rollbackErr != nil {
+		if rollbackErr := withAssetDir(x.cfg.GeoDataDir, func() error {
+			return r.AddRule(prevRules, false)
+		}); rollbackErr != nil {
 			x.Stop()
 			return fmt.Errorf("%w; restore routes: %v", err, rollbackErr)
 		}

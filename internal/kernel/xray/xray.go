@@ -5,15 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	appLog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/common/protocol"
-	commonSerial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
@@ -103,7 +100,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec) error {
 	}
 
 	// ── Phase 2: Create new instance with managed logger & dispatcher ───
-	inst, ld, err := newXrayInstance(pbConfig)
+	inst, ld, err := newXrayInstanceWithAssetDir(pbConfig, x.cfg.GeoDataDir)
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
 	}
@@ -204,7 +201,7 @@ func (x *Xray) rollbackStart(nodeConfig *model.NodeSpec, users []model.UserSpec)
 	if err != nil {
 		return err
 	}
-	inst, ld, err := newXrayInstance(pbConfig)
+	inst, ld, err := newXrayInstanceWithAssetDir(pbConfig, x.cfg.GeoDataDir)
 	if err != nil {
 		return err
 	}
@@ -841,12 +838,13 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 // serial.LoadJSONConfig so concurrent multi-node/machine startups never race
 // on process-global environment state while loading geoip/geosite assets.
 func loadJSONConfigWithAssetDir(data []byte, assetDir string) (*xrayCore.Config, error) {
-	xrayAssetEnvMu.Lock()
-	defer xrayAssetEnvMu.Unlock()
-	if assetDir != "" && os.Getenv("XRAY_LOCATION_ASSET") != assetDir {
-		_ = os.Setenv("XRAY_LOCATION_ASSET", assetDir)
-	}
-	return serial.LoadJSONConfig(bytes.NewReader(data))
+	var cfg *xrayCore.Config
+	err := withAssetDir(assetDir, func() error {
+		var loadErr error
+		cfg, loadErr = serial.LoadJSONConfig(bytes.NewReader(data))
+		return loadErr
+	})
+	return cfg, err
 }
 
 func (x *Xray) loadConfig(nc *model.NodeSpec, users []model.UserSpec) (*xrayCore.Config, error) {
@@ -1011,52 +1009,5 @@ func applyDispatcherConfig(ld *LimitDispatcher, proto string, nc *model.NodeSpec
 	ld.UpdateLimitsWithAccounts(emailToUID, emailToUUID, validAccounts, deviceLimits, speedLimits)
 }
 
-// newXrayInstance builds an xray-core v26.12+ Instance with our process-wide
-// multi-instance-safe logger and LimitDispatcher installed before any inbound
-// handler binds to inst.Dispatcher.
-func newXrayInstance(pbConfig *xrayCore.Config) (*xrayCore.Instance, *LimitDispatcher, error) {
-	inbounds := pbConfig.Inbound
-
-	logMsgType := commonSerial.GetMessageType((*appLog.Config)(nil))
-	var logCfg *appLog.Config
-	filteredApps := make([]*commonSerial.TypedMessage, 0, len(pbConfig.App))
-	for _, app := range pbConfig.App {
-		if app != nil && app.Type == logMsgType {
-			if raw, err := app.GetInstance(); err == nil {
-				logCfg, _ = raw.(*appLog.Config)
-			}
-			continue
-		}
-		filteredApps = append(filteredApps, app)
-	}
-	baseCfg := &xrayCore.Config{
-		Outbound:  pbConfig.Outbound,
-		App:       filteredApps,
-		Extension: pbConfig.Extension,
-	}
-
-	managedLog := newManagedXrayLogComponent(logCfg)
-	inst, err := xrayCore.New(baseCfg)
-	if err != nil {
-		_ = managedLog.Close()
-		return nil, nil, err
-	}
-	inst.AddComponents(managedLog)
-
-	var ld *LimitDispatcher
-	if inst.Dispatcher != nil {
-		ld = newLimitDispatcher(inst.Dispatcher)
-		inst.Dispatcher = ld
-	}
-
-	for _, inCfg := range inbounds {
-		if err := xrayCore.AddInboundHandler(inst, inCfg); err != nil {
-			_ = inst.Close()
-			return nil, nil, err
-		}
-	}
-	return inst, ld, nil
-}
-
-// xrayAssetEnvMu serialises XRAY_LOCATION_ASSET updates around serial.LoadJSONConfig.
+// xrayAssetEnvMu serialises XRAY_LOCATION_ASSET updates around geo asset loading.
 var xrayAssetEnvMu sync.Mutex

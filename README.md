@@ -10,7 +10,7 @@ Customized node backend for [Xboard](https://github.com/cedar2025/Xboard) mainta
 - Kernel: Upstream **xtls/xray-core** (latest stable) with log level fixed to `warning`
 - Protocols: **VLESS REALITY** (`vless` + `tls=2`) and **Shadowsocks** (traditional AEAD & SS-2022)
 - Sync: WebSocket push + REST polling dual channel with real-time hot reload & subscription-reset revocation
-- DNS & Routing: Fixed IPv4-only DNS (`8.8.8.8`, `8.8.4.4`, `queryStrategy: "UseIPv4"` + outbound `ForceIPv4`) and Xray official default routing (`domainStrategy: "AsIs"`, `rules: []`)
+- DNS & Routing: Fixed IPv4-only Google DoH (`https+local://8.8.8.8/dns-query`, `https+local://8.8.4.4/dns-query`, `queryStrategy: "UseIPv4"` + outbound `ForceIPv4`) and Xray official default routing (`domainStrategy: "AsIs"`, `rules: []`)
 - Deploy modes: **Node mode** and **Machine mode**
 
 ## Install (Debian 12 systemd)

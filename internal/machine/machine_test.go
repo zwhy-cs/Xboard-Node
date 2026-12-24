@@ -477,3 +477,36 @@ func TestOnWSStatusForIgnoresStaleClient(t *testing.T) {
 		t.Fatalf("callback after stopWS polluted wsDisconnectAt: %v", discAt)
 	}
 }
+
+func TestOnWSEventDisabledNodeTriggersRediscoverWithoutDisruptingSibling(t *testing.T) {
+	o := newTestOrchestrator()
+	mbSibling := controlplane.NewNodeMailbox()
+	mbSibling.MarkReady()
+	mbDisabled := controlplane.NewNodeMailbox()
+	mbDisabled.MarkReady()
+
+	o.eventsMu.Lock()
+	o.mailboxes[1] = mbSibling
+	o.mailboxes[2] = mbDisabled
+	o.eventsMu.Unlock()
+
+	disabled := false
+	o.onWSEvent(panel.WSEvent{
+		Type:   panel.WSEventSyncConfig,
+		NodeID: 2,
+		Config: &panel.NodeConfig{Enabled: &disabled},
+	})
+
+	select {
+	case <-o.rediscoverCh:
+	default:
+		t.Fatal("expected disabled sync.config to trigger machine rediscovery")
+	}
+
+	if st := mbSibling.DrainIfReady(); st.HasConfig || st.HasUsers || st.NeedsReconcile {
+		t.Fatalf("disabled node event unexpectedly dirtied sibling mailbox: %+v", st)
+	}
+	if st := mbDisabled.DrainIfReady(); st.HasConfig || st.HasUsers || st.NeedsReconcile {
+		t.Fatalf("disabled node event should not enqueue invalid config into mailbox: %+v", st)
+	}
+}

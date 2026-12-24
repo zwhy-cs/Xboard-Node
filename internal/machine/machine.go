@@ -529,6 +529,11 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		nlog.Core().Debug("machine ws event missing node_id, dropping", "type", event.Type)
 		return
 	}
+	if event.Type == panel.WSEventSyncConfig && event.Config.Disabled() {
+		nlog.Core().Info("machine ws event reported disabled node, triggering rediscovery", "node_id", nodeID)
+		o.requestRediscover()
+		return
+	}
 
 	translated, err := controlplane.TranslateWSEvent(event)
 	if err != nil {
