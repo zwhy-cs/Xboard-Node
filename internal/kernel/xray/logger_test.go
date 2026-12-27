@@ -100,6 +100,10 @@ func TestManagedXrayLogger_SurvivesMultiInstanceCloseAndFailedReload(t *testing.
 
 	buf.Reset()
 	xrayLog.Record(&xrayLog.GeneralMessage{
+		Severity: xrayLog.Severity_Error,
+		Content:  "node-a-error-logging",
+	})
+	xrayLog.Record(&xrayLog.GeneralMessage{
 		Severity: xrayLog.Severity_Warning,
 		Content:  "node-a-still-logging",
 	})
@@ -115,19 +119,37 @@ func TestManagedXrayLogger_SurvivesMultiInstanceCloseAndFailedReload(t *testing.
 	})
 
 	out := buf.String()
+	if !strings.Contains(out, "node-a-error-logging") {
+		t.Fatalf("expected Error log to remain active after closing another instance, got %q", out)
+	}
 	if !strings.Contains(out, "node-a-still-logging") {
 		t.Fatalf("expected Warning log to remain active after closing another instance, got %q", out)
 	}
 	if strings.Contains(out, "should-be-filtered-at-warning") {
 		t.Fatalf("expected Info log to be filtered when xray loglevel is fixed to warning, got %q", out)
 	}
-	if !strings.Contains(out, "example.com:443") {
-		t.Fatalf("expected AccessMessage to remain active, got %q", out)
+	if strings.Contains(out, "example.com:443") || strings.Contains(out, "accepted") {
+		t.Fatalf("expected AccessMessage to be disabled when access log is none, got %q", out)
 	}
 
 	// Verify native xray timestamp format matched by xbctl status journalctl regex.
 	tsRe := regexp.MustCompile(`(?m)^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6} `)
 	if !tsRe.MatchString(out) {
 		t.Fatalf("expected xray native timestamp prefix YYYY/MM/DD HH:MM:SS.uuuuuu, got %q", out)
+	}
+
+	// Closing the last active instance must keep access logs disabled in fallback mode.
+	if err := instA.Close(); err != nil {
+		t.Fatalf("instA.Close() error = %v", err)
+	}
+	buf.Reset()
+	xrayLog.Record(&xrayLog.AccessMessage{
+		From:   "1.2.3.4:5678",
+		To:     "cp.cloudflare.com:80",
+		Status: xrayLog.AccessAccepted,
+		Email:  "user@1",
+	})
+	if out := buf.String(); out != "" {
+		t.Fatalf("expected AccessMessage to stay disabled with no active instances, got %q", out)
 	}
 }

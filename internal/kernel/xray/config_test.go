@@ -304,8 +304,8 @@ func TestBuildConfig_LogLevel(t *testing.T) {
 			if logCfg["loglevel"] != "warning" {
 				t.Errorf("buildConfig log.loglevel = %v, want warning", logCfg["loglevel"])
 			}
-			if logCfg["error"] != "" || logCfg["access"] != "" {
-				t.Errorf("buildConfig log console outputs = (error=%v, access=%v), want (\"\", \"\")", logCfg["error"], logCfg["access"])
+			if logCfg["error"] != "" || logCfg["access"] != "none" {
+				t.Errorf("buildConfig log outputs = (error=%v, access=%v), want (\"\", \"none\")", logCfg["error"], logCfg["access"])
 			}
 		})
 	}
@@ -1023,8 +1023,8 @@ func TestBuildConfig_FixedDNSAndDefaultRoutingBuiltByXrayCore(t *testing.T) {
 			if c.ErrorLogLevel != xrayLog.Severity_Warning {
 				t.Fatalf("log.ErrorLogLevel = %v, want Severity_Warning", c.ErrorLogLevel)
 			}
-			if c.ErrorLogType != appLog.LogType_Console || c.AccessLogType != appLog.LogType_Console {
-				t.Fatalf("log types = (err=%v, acc=%v), want Console", c.ErrorLogType, c.AccessLogType)
+			if c.ErrorLogType != appLog.LogType_Console || c.AccessLogType != appLog.LogType_None {
+				t.Fatalf("log types = (err=%v, acc=%v), want (Console, None)", c.ErrorLogType, c.AccessLogType)
 			}
 		}
 	}

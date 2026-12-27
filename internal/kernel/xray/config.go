@@ -149,7 +149,7 @@ func buildConfigValidated(nc *model.NodeSpec, users []model.UserSpec) (M, error)
 		"log": M{
 			"loglevel": fixedXrayLogLevel,
 			"error":    "",
-			"access":   "",
+			"access":   "none",
 		},
 		"dns":   fixedDNSConfig(),
 		"stats": M{},

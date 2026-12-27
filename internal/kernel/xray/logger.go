@@ -56,7 +56,7 @@ func newManagedXrayLogger(out io.Writer) *managedXrayLogger {
 	}
 	l.effectiveSeverity.Store(int32(xrayLog.Severity_Warning))
 	l.errorEnabled.Store(true)
-	l.accessEnabled.Store(true)
+	l.accessEnabled.Store(false)
 	l.dnsEnabled.Store(false)
 	return l
 }
@@ -71,7 +71,7 @@ func newManagedXrayLogComponent(logCfg *appLog.Config) *managedXrayLogFeature {
 	entry := xrayLogInstanceConfig{
 		errorSeverity: xrayLog.Severity_Warning,
 		errorEnabled:  true,
-		accessEnabled: true,
+		accessEnabled: false,
 		dnsEnabled:    false,
 		active:        true,
 	}
@@ -137,7 +137,7 @@ func (l *managedXrayLogger) recalculateLocked() {
 	if !hasActive {
 		l.effectiveSeverity.Store(int32(xrayLog.Severity_Warning))
 		l.errorEnabled.Store(true)
-		l.accessEnabled.Store(true)
+		l.accessEnabled.Store(false)
 		l.dnsEnabled.Store(false)
 		return
 	}
