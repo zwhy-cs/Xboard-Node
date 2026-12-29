@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,5 +128,38 @@ func TestBuildInstanceRunners_ExpandsNodesAndMachines(t *testing.T) {
 	}
 	if runners[0].startDelay != 0 || runners[1].startDelay != 0 || runners[2].startDelay != 250*time.Millisecond {
 		t.Fatalf("unexpected start delays: %v, %v, %v", runners[0].startDelay, runners[1].startDelay, runners[2].startDelay)
+	}
+}
+
+func TestStartHealthServer_BindsLoopbackOnly(t *testing.T) {
+	srv, ln, err := startHealthServer(0)
+	if err != nil {
+		t.Fatalf("startHealthServer(0) error = %v", err)
+	}
+	defer srv.Close()
+
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected listener addr type %T", ln.Addr())
+	}
+	if !tcpAddr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatalf("health listener IP = %v, want 127.0.0.1", tcpAddr.IP)
+	}
+
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + ln.Addr().String() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /healthz body error = %v", err)
+	}
+	if string(body) != `{"status":"ok"}` {
+		t.Fatalf("GET /healthz body = %q, want %q", string(body), `{"status":"ok"}`)
 	}
 }

@@ -70,6 +70,30 @@ func main() {
 	runWithReload(rootCfg, *configPath)
 }
 
+// startHealthServer starts the local loopback HTTP health-check server on
+// 127.0.0.1:port so health checks are never exposed on public interfaces.
+func startHealthServer(port int) (*http.Server, net.Listener, error) {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"status":"ok"}`))
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		nlog.Core().Debug(fmt.Sprintf("health check listening on %s", ln.Addr().String()))
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			nlog.Core().Warn("health check server stopped", "error", err)
+		}
+	}()
+	return srv, ln, nil
+}
+
 // runWithReload restarts all node services when the config file changes.
 func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	var healthSrv *http.Server
@@ -78,25 +102,13 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		if port <= 0 {
 			return
 		}
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		srv, _, err := startHealthServer(port)
 		if err != nil {
-			nlog.Core().Error("failed to start health check listener", "port", port, "error", err)
+			nlog.Core().Error("failed to start health check listener", "addr", fmt.Sprintf("127.0.0.1:%d", port), "error", err)
 			os.Exit(1)
 		}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
-		})
-		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		healthSrv = srv
 		healthPort = port
-		go func() {
-			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
-			if err := healthSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				nlog.Core().Warn("health check server stopped", "error", err)
-			}
-		}()
 	}
 
 	initialInstances, err := initialRoot.NormalizeInstances()
