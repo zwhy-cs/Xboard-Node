@@ -1,7 +1,9 @@
 package xray
 
 import (
+	"bytes"
 	"context"
+	"io"
 	stdnet "net"
 	"sync"
 	"sync/atomic"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
@@ -574,8 +577,9 @@ func TestLimitDispatcher_GetConnectionStateConcurrentSafety(t *testing.T) {
 }
 
 type captureCtxInnerDispatcher struct {
-	mu          sync.Mutex
-	dispatched  context.Context
+	mu         sync.Mutex
+	dispatched context.Context
+	started    chan struct{}
 }
 
 func (c *captureCtxInnerDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*buf.Link, error) {
@@ -584,12 +588,22 @@ func (c *captureCtxInnerDispatcher) Dispatch(ctx context.Context, _ net.Destinat
 	c.mu.Unlock()
 	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
 }
-func (c *captureCtxInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, _ *buf.Link) error {
-	return nil
+func (c *captureCtxInnerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *buf.Link) error {
+	c.mu.Lock()
+	c.dispatched = ctx
+	c.mu.Unlock()
+	if c.started != nil {
+		select {
+		case c.started <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *testing.T) {
-	inner := &captureCtxInnerDispatcher{}
+	inner := &captureCtxInnerDispatcher{started: make(chan struct{}, 1)}
 	ld := newLimitDispatcher(inner)
 	email := userEmail(1)
 	ld.UpdateLimitsWithUUID(
@@ -611,11 +625,17 @@ func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *test
 		t.Fatalf("Dispatch() error = %v", err)
 	}
 
+	select {
+	case <-inner.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for inner DispatchLink")
+	}
+
 	inner.mu.Lock()
 	childCtx := inner.dispatched
 	inner.mu.Unlock()
 	if childCtx == nil {
-		t.Fatal("expected inner Dispatch to receive child context")
+		t.Fatal("expected inner DispatchLink to receive child context")
 	}
 	if childCtx.Err() != nil {
 		t.Fatalf("expected child context active before CloseUser, got %v", childCtx.Err())
@@ -625,7 +645,7 @@ func TestLimitDispatcher_UnlimitedDispatchCancelsChildContextOnCloseUser(t *test
 		t.Fatalf("CloseUser() = %d, want 1", closed)
 	}
 	if childCtx.Err() == nil {
-		t.Fatal("expected child context passed to unlimited inner Dispatch to be cancelled on CloseUser")
+		t.Fatal("expected child context passed to unlimited inner DispatchLink to be cancelled on CloseUser")
 	}
 	if !conn.closed.Load() {
 		t.Fatal("expected si.Conn.Close() on unlimited CloseUser")
@@ -696,4 +716,260 @@ func TestLimitDispatcher_CloseAllAndResetConnsInterruptAllActiveConnections(t *t
 			t.Fatalf("connCount after ResetConns = %d, want 0", got)
 		}
 	})
+}
+
+type waitEOFInnerDispatcher struct{}
+
+func (w *waitEOFInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*buf.Link, error) {
+	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+}
+
+func (w *waitEOFInnerDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func waitForConnCount(t *testing.T, ld *LimitDispatcher, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for ld.connCount.Load() != want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := ld.connCount.Load(); got != want {
+		t.Fatalf("connCount = %d, want %d", got, want)
+	}
+}
+
+func TestLimitDispatcher_HotUpdateDeviceLimitTransitionsReleaseCleanly(t *testing.T) {
+	t.Run("unlimited to limited via Dispatch and delConn", func(t *testing.T) {
+		ld := newLimitDispatcher(&waitEOFInnerDispatcher{})
+		email := userEmail(1)
+		dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+		// Start unlimited so unlimitedIPs records an entry for email.
+		ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+		ctx1 := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.1.1.1"), 10001),
+			User:   &protocol.MemoryUser{Email: email},
+		})
+		link1, err := ld.Dispatch(ctx1, dest)
+		if err != nil {
+			t.Fatalf("initial unlimited Dispatch() error = %v", err)
+		}
+		_ = common.Close(link1.Writer)
+		waitForConnCount(t, ld, 0)
+
+		// Hot-update to device_limit=1 without restarting the kernel.
+		ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+
+		ctx2 := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.1.1.1"), 10002),
+			User:   &protocol.MemoryUser{Email: email},
+		})
+		link2, err := ld.Dispatch(ctx2, dest)
+		if err != nil {
+			t.Fatalf("limited Dispatch() error = %v", err)
+		}
+		_ = common.Close(link2.Writer)
+		waitForConnCount(t, ld, 0)
+
+		// After link2 closes, limitedIPs must be released so a lexicographically
+		// higher IP is admitted instead of permanently hitting device limit.
+		ctx3 := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("9.9.9.9"), 10003),
+			User:   &protocol.MemoryUser{Email: email},
+		})
+		link3, err := ld.Dispatch(ctx3, dest)
+		if err != nil {
+			t.Fatalf("expected 9.9.9.9 to be allowed after 1.1.1.1 closed, got %v", err)
+		}
+		_ = common.Close(link3.Writer)
+		waitForConnCount(t, ld, 0)
+
+		if alive, count := ld.GetConnectionState(); count != 0 || len(alive) != 0 {
+			t.Fatalf("expected clean state after close, got count=%d alive=%v", count, alive)
+		}
+
+		// Direct checkDeviceLimit + delConn must also release limitedIPs even
+		// though unlimitedIPs still holds the email entry.
+		if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+			t.Fatal("expected 1.1.1.1 to be allowed")
+		}
+		ld.delConn(email, "1.1.1.1")
+		if ld.checkDeviceLimit(email, "9.9.9.9", true) {
+			t.Fatal("expected 9.9.9.9 to be allowed after delConn released 1.1.1.1")
+		}
+		ld.delConn(email, "9.9.9.9")
+	})
+
+	t.Run("limited to unlimited keeps per-connection table release accurate", func(t *testing.T) {
+		ld := newLimitDispatcher(&waitEOFInnerDispatcher{})
+		email := userEmail(1)
+		dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+		// Open connection while device_limit=1 (recorded in limitedIPs).
+		ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+		ctxLimited := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("1.1.1.1"), 20001),
+			User:   &protocol.MemoryUser{Email: email},
+		})
+		linkLimited, err := ld.Dispatch(ctxLimited, dest)
+		if err != nil {
+			t.Fatalf("limited Dispatch() error = %v", err)
+		}
+
+		// Hot-update to unlimited (device_limit=0) and open a second connection
+		// (recorded in unlimitedIPs).
+		ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+		ctxUnlimited := session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress("2.2.2.2"), 20002),
+			User:   &protocol.MemoryUser{Email: email},
+		})
+		linkUnlimited, err := ld.Dispatch(ctxUnlimited, dest)
+		if err != nil {
+			t.Fatalf("unlimited Dispatch() error = %v", err)
+		}
+
+		// Closing the original limited connection must remove 1.1.1.1 from
+		// limitedIPs while leaving 2.2.2.2 alive.
+		_ = common.Close(linkLimited.Writer)
+		waitForConnCount(t, ld, 1)
+		alive, count := ld.GetConnectionState()
+		if count != 1 || alive[1]["1.1.1.1"] || !alive[1]["2.2.2.2"] {
+			t.Fatalf("unexpected state after closing limited conn: count=%d alive=%v", count, alive)
+		}
+
+		_ = common.Close(linkUnlimited.Writer)
+		waitForConnCount(t, ld, 0)
+		alive, count = ld.GetConnectionState()
+		if count != 0 || len(alive) != 0 {
+			t.Fatalf("expected clean state after closing all conns, got count=%d alive=%v", count, alive)
+		}
+	})
+}
+
+type halfCloseEchoInnerDispatcher struct {
+	mu             sync.Mutex
+	lastCtx        context.Context
+	ctxErrAfterEOF atomic.Value
+}
+
+func (h *halfCloseEchoInnerDispatcher) Dispatch(_ context.Context, _ net.Destination) (*buf.Link, error) {
+	return &buf.Link{Reader: nopReader{}, Writer: buf.Discard}, nil
+}
+
+func (h *halfCloseEchoInnerDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
+	h.mu.Lock()
+	h.lastCtx = ctx
+	h.mu.Unlock()
+
+	var req bytes.Buffer
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		for _, b := range mb {
+			req.Write(b.Bytes())
+		}
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		h.ctxErrAfterEOF.Store(ctx.Err())
+		return ctx.Err()
+	}
+	reply := append([]byte("echo:"), req.Bytes()...)
+	if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, reply)); err != nil {
+		return err
+	}
+	return common.Close(link.Writer)
+}
+
+func TestLimitDispatcher_HalfCloseAllowsDownlinkAndCancelsChildCtxOnFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		speedLimits map[string]int
+	}{
+		{name: "unlimited", speedLimits: nil},
+		{name: "rate_limited", speedLimits: map[string]int{userEmail(1): 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &halfCloseEchoInnerDispatcher{}
+			ld := newLimitDispatcher(inner)
+			email := userEmail(1)
+			ld.UpdateLimitsWithUUID(
+				map[string]int{email: 1},
+				map[string]string{email: "uuid-1"},
+				map[string]int{email: 1},
+				tc.speedLimits,
+			)
+
+			// Use a long-lived parent context (context.Background()) to verify
+			// dispatchCtx is cancelled cleanly when DispatchLink finishes.
+			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+				Source: net.TCPDestination(net.ParseAddress("1.2.3.4"), 34567),
+				User:   &protocol.MemoryUser{Email: email},
+			})
+			dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+
+			link, err := ld.Dispatch(ctx, dest)
+			if err != nil {
+				t.Fatalf("Dispatch() error = %v", err)
+			}
+
+			// Send request and perform TCP half-close on uplink writer while expecting
+			// the full downlink response.
+			if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("hello"))); err != nil {
+				t.Fatalf("WriteMultiBuffer() error = %v", err)
+			}
+			if err := common.Close(link.Writer); err != nil {
+				t.Fatalf("Close(link.Writer) error = %v", err)
+			}
+
+			var resp bytes.Buffer
+			for {
+				mb, err := link.Reader.ReadMultiBuffer()
+				for _, b := range mb {
+					resp.Write(b.Bytes())
+				}
+				buf.ReleaseMulti(mb)
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					t.Fatalf("ReadMultiBuffer() unexpected error = %v", err)
+				}
+			}
+
+			if got := inner.ctxErrAfterEOF.Load(); got != nil {
+				t.Fatalf("dispatchCtx was canceled prematurely on uplink half-close: %v", got)
+			}
+			if resp.String() != "echo:hello" {
+				t.Fatalf("downlink response = %q, want %q", resp.String(), "echo:hello")
+			}
+
+			waitForConnCount(t, ld, 0)
+			if alive, count := ld.GetConnectionState(); count != 0 || len(alive) != 0 {
+				t.Fatalf("expected clean state after DispatchLink completed, got count=%d alive=%v", count, alive)
+			}
+
+			inner.mu.Lock()
+			childCtx := inner.lastCtx
+			inner.mu.Unlock()
+			if childCtx == nil || childCtx.Err() == nil {
+				t.Fatalf("expected dispatchCtx to be cancelled after DispatchLink completed (preventing context leak), got ctx=%v err=%v", childCtx, childCtx.Err())
+			}
+		})
+	}
 }

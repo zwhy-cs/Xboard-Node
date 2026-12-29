@@ -1,6 +1,8 @@
 package tracker
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -251,4 +253,78 @@ func TestRestoreAliveIPs_ResetsHashForRetry(t *testing.T) {
 	if len(retried[1]) != 1 || retried[1][0] != "1.1.1.1" {
 		t.Fatalf("retried FlushAliveIPs after RestoreAliveIPs = %v, want user 1 -> [1.1.1.1]", retried)
 	}
+}
+
+func TestFlushAliveIPs_ReturnsIndependentCopyConcurrentSafe(t *testing.T) {
+	tr := New()
+	tr.Process(map[int][2]int64{1: {100, 200}}, map[int]map[string]bool{
+		1: {"1.1.1.1": true},
+	}, 1)
+
+	first := tr.FlushAliveIPs()
+	if len(first[1]) != 1 || first[1][0] != "1.1.1.1" {
+		t.Fatalf("first FlushAliveIPs = %v, want user 1 -> [1.1.1.1]", first)
+	}
+
+	// Mutating the tracker snapshot and flushing again must not mutate maps
+	// already handed off to async reporters.
+	tr.Process(map[int][2]int64{2: {10, 20}}, map[int]map[string]bool{
+		2: {"2.2.2.2": true},
+	}, 1)
+	second := tr.FlushAliveIPs()
+	if len(first[1]) != 1 || first[1][0] != "1.1.1.1" {
+		t.Fatalf("first snapshot mutated by subsequent FlushAliveIPs: %v", first)
+	}
+	if _, leaked := first[2]; leaked {
+		t.Fatalf("first snapshot polluted with second snapshot user: %v", first)
+	}
+	if len(second[2]) != 1 || second[2][0] != "2.2.2.2" {
+		t.Fatalf("second FlushAliveIPs = %v, want user 2 -> [2.2.2.2]", second)
+	}
+
+	// Exercise concurrent Process, FlushAliveIPs, async map iteration, and RestoreAliveIPs.
+	var writerWG, readerWG sync.WaitGroup
+	stop := make(chan struct{})
+
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				ip := fmt.Sprintf("10.0.0.%d", i%16+1)
+				tr.Process(map[int][2]int64{1: {int64(i), int64(i)}}, map[int]map[string]bool{
+					1: {ip: true},
+				}, 1)
+			}
+		}
+	}()
+
+	for g := 0; g < 3; g++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for i := 0; i < 200; i++ {
+				m := tr.FlushAliveIPs()
+				if m == nil {
+					continue
+				}
+				for uid, ips := range m {
+					_ = uid
+					for _, ip := range ips {
+						_ = ip
+					}
+				}
+				if i%5 == 0 {
+					tr.RestoreAliveIPs(m)
+				}
+			}
+		}()
+	}
+
+	readerWG.Wait()
+	close(stop)
+	writerWG.Wait()
 }

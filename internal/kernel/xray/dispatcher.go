@@ -37,11 +37,12 @@ func newLimitDispatcher(inner routing.Dispatcher) *LimitDispatcher {
 // Xray's mux/XUDP close path performs a concrete type assertion
 // `s.input.(*pipe.Reader)` on the Reader returned by Dispatch().
 // Therefore Dispatch() NEVER wraps the returned inboundLink.Reader:
-//   - For unlimited users, Dispatch() delegates directly to innerDisp.Dispatch()
-//     and wraps only inboundLink.Writer for lifecycle tracking.
-//   - For speed-limited users, Dispatch() allocates a pair of native pipes,
-//     returns the raw *pipe.Reader to the caller (keeping mux/XUDP intact),
-//     and applies rate limiting to both directions via innerDisp.DispatchLink().
+// all authenticated Dispatch() calls allocate native pipes, return the raw
+// *pipe.Reader to the caller (keeping mux/XUDP intact), bridge through
+// innerDisp.DispatchLink() (applying rate limiting when configured), and
+// cancel dispatchCtx / release device slots only when DispatchLink completes
+// or the connection is interrupted (preserving TCP half-close responses and
+// preventing dispatchCtx leaks on long-lived parent contexts).
 type LimitDispatcher struct {
 	innerDisp routing.Dispatcher
 
@@ -93,7 +94,7 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, trackedLimited, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
@@ -102,34 +103,21 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return d.innerDisp.Dispatch(ctx, dest)
 	}
 
-	if lim := d.resolveSpeedLimiter(email); lim != nil {
-		return d.dispatchRateLimited(ctx, dest, email, sourceIP, isTCP, lim)
-	}
-
-	dispatchCtx, cancel := context.WithCancel(ctx)
-	link, err := d.innerDisp.Dispatch(dispatchCtx, dest)
-	if err != nil {
-		cancel()
-		if isTCP {
-			d.delConn(email, sourceIP)
-		}
-		return nil, err
-	}
-
-	if _, err := d.trackLinkWithCancel(link, email, sourceIP, isTCP, nil, dispatchCtx, cancel); err != nil {
-		return nil, err
-	}
-	return link, nil
+	lim := d.resolveSpeedLimiter(email)
+	return d.dispatchBridged(ctx, dest, email, sourceIP, isTCP, trackedLimited, lim)
 }
 
-// dispatchRateLimited bridges Dispatch() through innerDisp.DispatchLink() using
+// dispatchBridged bridges Dispatch() through innerDisp.DispatchLink() using
 // native pipes so that inboundLink.Reader remains a raw *pipe.Reader (required
-// by xray's mux/XUDP close path) while both uplink and downlink are rate-limited.
-func (d *LimitDispatcher) dispatchRateLimited(
+// by xray's mux/XUDP close path), optional rate limiting applies to both
+// directions, client TCP half-close (Close on link.Writer) never aborts an
+// in-flight downlink response, and dispatchCtx is always cancelled when
+// DispatchLink finishes.
+func (d *LimitDispatcher) dispatchBridged(
 	ctx context.Context,
 	dest net.Destination,
 	email, sourceIP string,
-	isTCP bool,
+	isTCP, trackedLimited bool,
 	lim *rate.Limiter,
 ) (*buf.Link, error) {
 	dispatchCtx, cancel := context.WithCancel(ctx)
@@ -147,13 +135,13 @@ func (d *LimitDispatcher) dispatchRateLimited(
 			cancel()
 			d.unregisterConn(email, connID)
 			if isTCP {
-				d.delConn(email, sourceIP)
+				d.releaseDeviceConn(email, sourceIP, trackedLimited)
 			}
 			d.connCount.Add(-1)
 		}
 	}
 
-	err := d.registerConnWithID(email, account, connID, func() {
+	abort := func() {
 		cancel()
 		common.Interrupt(downlinkReader)
 		common.Interrupt(uplinkWriter)
@@ -163,34 +151,46 @@ func (d *LimitDispatcher) dispatchRateLimited(
 			_ = inboundConn.Close()
 		}
 		onClose()
-	})
+	}
+
+	err := d.registerConnWithID(email, account, connID, abort)
 	if err != nil {
 		return nil, err
 	}
 
+	// Only trigger abort on Interrupt(), not on graceful Close(): Xray inbounds
+	// close link.Writer on client TCP half-close (FIN) while the downlink
+	// response is still in flight. Lifecycle cleanup (including cancel())
+	// completes when DispatchLink returns below.
 	inboundLink := &buf.Link{
 		Reader: downlinkReader, // raw *pipe.Reader — preserves mux/XUDP compatibility
 		Writer: &closeTrackingWriter{
-			Writer:  uplinkWriter,
-			ctx:     dispatchCtx,
-			limiter: lim,
-			onClose: onClose,
+			Writer:      uplinkWriter,
+			ctx:         dispatchCtx,
+			limiter:     lim,
+			onInterrupt: abort,
 		},
 	}
 
-	outboundLink := &buf.Link{
-		Reader: uplinkReader,
-		Writer: &closeTrackingWriter{
+	var outWriter buf.Writer = downlinkWriter
+	if lim != nil {
+		outWriter = &closeTrackingWriter{
 			Writer:  downlinkWriter,
 			ctx:     dispatchCtx,
 			limiter: lim,
-		},
+		}
+	}
+	outboundLink := &buf.Link{
+		Reader: uplinkReader,
+		Writer: outWriter,
 	}
 
 	go func() {
 		if err := d.innerDisp.DispatchLink(dispatchCtx, dest, outboundLink); err != nil {
 			common.Interrupt(uplinkReader)
 			common.Interrupt(downlinkWriter)
+		} else {
+			_ = common.Close(downlinkWriter)
 		}
 		onClose()
 	}()
@@ -199,7 +199,7 @@ func (d *LimitDispatcher) dispatchRateLimited(
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, trackedLimited, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	if email != "" {
 		ctx, cancel = context.WithCancel(ctx)
 		lim := d.resolveSpeedLimiter(email)
-		release, err = d.trackLinkWithCancel(link, email, sourceIP, isTCP, lim, ctx, cancel)
+		release, err = d.trackLinkWithMode(link, email, sourceIP, isTCP, true, trackedLimited, lim, ctx, cancel)
 		if err != nil {
 			return err
 		}
@@ -233,27 +233,29 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
-// device limits, and returns the user's email, source IP, and TCP flag.
+// device limits, and returns the user's email, source IP, TCP flag, and which
+// device-tracking table recorded the connection.
 // Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
+func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP, trackedLimited bool, err error) {
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
 	email = si.User.Email
 	if err := d.verifyActiveUser(email, si.User.Account); err != nil {
 		nlog.Core().Debug("xray: rejected stale or revoked user session", "email", email, "error", err)
-		return "", "", false, err
+		return "", "", false, false, err
 	}
 
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
 
-	if d.checkDeviceLimit(email, sourceIP, isTCP) {
+	rejected, limited := d.admitDeviceLimit(email, sourceIP, isTCP)
+	if rejected {
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
+		return "", "", false, false, errors.New("device limit exceeded for " + email)
 	}
-	return email, sourceIP, isTCP, nil
+	return email, sourceIP, isTCP, limited, nil
 }
 
 // verifyActiveUser ensures the session's user is still authorized and that
@@ -303,6 +305,10 @@ func (d *LimitDispatcher) trackLink(link *buf.Link, email, sourceIP string, isTC
 }
 
 func (d *LimitDispatcher) trackLinkWithCancel(link *buf.Link, email, sourceIP string, isTCP bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) (func(), error) {
+	return d.trackLinkWithMode(link, email, sourceIP, isTCP, false, false, lim, ctx, cancel)
+}
+
+func (d *LimitDispatcher) trackLinkWithMode(link *buf.Link, email, sourceIP string, isTCP, hasTableHint, trackedLimited bool, lim *rate.Limiter, ctx context.Context, cancel context.CancelFunc) (func(), error) {
 	d.connCount.Add(1)
 	connID := d.nextConnID.Add(1)
 	origReader := link.Reader
@@ -315,7 +321,11 @@ func (d *LimitDispatcher) trackLinkWithCancel(link *buf.Link, email, sourceIP st
 		if closed.CompareAndSwap(false, true) {
 			d.unregisterConn(email, connID)
 			if isTCP {
-				d.delConn(email, sourceIP)
+				if hasTableHint {
+					d.releaseDeviceConn(email, sourceIP, trackedLimited)
+				} else {
+					d.delConn(email, sourceIP)
+				}
 			}
 			d.connCount.Add(-1)
 		}
@@ -613,26 +623,44 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 // Fast path: unlimited users use lock-free sync.Map.
 // Slow path: limited users use RWMutex with deterministic IP ordering.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
+	rejected, _ := d.admitDeviceLimit(email, sourceIP, isTCP)
+	return rejected
+}
+
+func (d *LimitDispatcher) recordUnlimitedTCP(email, sourceIP string, isTCP bool) {
+	if !isTCP {
+		return
+	}
+	v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+	ic := v.(*ipCounter)
+	rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+	rv.(*atomic.Int64).Add(1)
+}
+
+// admitDeviceLimit checks per-user device limits and records the connection,
+// returning whether the connection was rejected and whether it was recorded in
+// limitedIPs (true) vs unlimitedIPs (false) so release always targets the exact
+// table even if device_limit is hot-updated while connections are open.
+func (d *LimitDispatcher) admitDeviceLimit(email, sourceIP string, isTCP bool) (rejected bool, limited bool) {
 	d.mu.RLock()
 	limit, hasLimit := d.deviceLimits[email]
 	d.mu.RUnlock()
 
 	// Fast path: no device limit — use lock-free sync.Map.
 	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
-		return false
+		d.recordUnlimitedTCP(email, sourceIP, isTCP)
+		return false, false
 	}
 
-	// A reset can release the last session and delete this user's IP map.
-	// Check and reserve the slot under the same lock.
+	// A reset or hot limit update can change deviceLimits before we take the
+	// write lock; re-check under mu.Lock so admission and table choice agree.
 	d.mu.Lock()
+	limit, hasLimit = d.deviceLimits[email]
+	if !hasLimit || limit <= 0 {
+		d.mu.Unlock()
+		d.recordUnlimitedTCP(email, sourceIP, isTCP)
+		return false, false
+	}
 	defer d.mu.Unlock()
 
 	ips := d.limitedIPs[email]
@@ -645,14 +673,14 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 		if isTCP {
 			ips[sourceIP]++
 		}
-		return false
+		return false, true
 	}
 
 	if len(ips) < limit {
 		if isTCP {
 			ips[sourceIP]++
 		}
-		return false
+		return false, true
 	}
 
 	// Over limit — deterministic: allow lowest IPs lexicographically.
@@ -668,27 +696,38 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 			if isTCP {
 				ips[sourceIP]++
 			}
-			return false
+			return false, true
 		}
 	}
-	return true
+	return true, false
 }
 
-// delConn decrements the IP refcount when a connection closes.
-func (d *LimitDispatcher) delConn(email, sourceIP string) {
-	// Check if this is an unlimited user first (lock-free).
-	if v, ok := d.unlimitedIPs.Load(email); ok {
-		ic := v.(*ipCounter)
-		if rv, ok := ic.ips.Load(sourceIP); ok {
-			counter := rv.(*atomic.Int64)
-			if counter.Add(-1) <= 0 {
+func (d *LimitDispatcher) releaseUnlimitedConn(email, sourceIP string) bool {
+	v, ok := d.unlimitedIPs.Load(email)
+	if !ok {
+		return false
+	}
+	ic := v.(*ipCounter)
+	rv, ok := ic.ips.Load(sourceIP)
+	if !ok {
+		return false
+	}
+	counter := rv.(*atomic.Int64)
+	for {
+		cur := counter.Load()
+		if cur <= 0 {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur-1) {
+			if cur-1 == 0 {
 				ic.ips.Delete(sourceIP)
 			}
+			return true
 		}
-		return
 	}
+}
 
-	// Limited user — use write lock.
+func (d *LimitDispatcher) releaseLimitedConn(email, sourceIP string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ips, ok := d.limitedIPs[email]; ok {
@@ -700,6 +739,25 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 			delete(d.limitedIPs, email)
 		}
 	}
+}
+
+func (d *LimitDispatcher) releaseDeviceConn(email, sourceIP string, limited bool) {
+	if limited {
+		d.releaseLimitedConn(email, sourceIP)
+		return
+	}
+	d.releaseUnlimitedConn(email, sourceIP)
+}
+
+// delConn decrements the IP refcount when a connection closes without an
+// explicit table hint. Only skips limitedIPs if an active entry was actually
+// decremented in unlimitedIPs so hot-updating device_limit never strands
+// limitedIPs entries.
+func (d *LimitDispatcher) delConn(email, sourceIP string) {
+	if d.releaseUnlimitedConn(email, sourceIP) {
+		return
+	}
+	d.releaseLimitedConn(email, sourceIP)
 }
 
 // ─── I/O wrappers ───────────────────────────────────────────────────────────
@@ -730,10 +788,11 @@ func waitRateLimit(ctx context.Context, lim *rate.Limiter, n int) error {
 
 type closeTrackingWriter struct {
 	buf.Writer
-	ctx     context.Context
-	limiter *rate.Limiter
-	onClose func()
-	closed  atomic.Bool
+	ctx         context.Context
+	limiter     *rate.Limiter
+	onClose     func()
+	onInterrupt func()
+	closed      atomic.Bool
 }
 
 func (w *closeTrackingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -756,8 +815,12 @@ func (w *closeTrackingWriter) Close() error {
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.onClose != nil && w.closed.CompareAndSwap(false, true) {
-		w.onClose()
+	cb := w.onInterrupt
+	if cb == nil {
+		cb = w.onClose
+	}
+	if cb != nil && w.closed.CompareAndSwap(false, true) {
+		cb()
 	}
 	common.Interrupt(w.Writer)
 }

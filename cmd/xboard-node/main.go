@@ -167,55 +167,15 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			startHealth(targetHealthPort)
 		}
 
-		errCh := make(chan error, len(instances))
+		runners := buildInstanceRunners(instances)
+		errCh := make(chan error, 1)
 		doneCh := make(chan struct{})
-		var wg sync.WaitGroup
-		for _, instanceCfg := range instances {
-			instanceCfg := instanceCfg
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if instanceCfg.IsMachineMode() {
-					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
-					orch := machine.New(instanceCfg)
-					if err := orch.Run(ctx); err != nil {
-						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
-						errCh <- err
-						cancel()
-					}
-					return
-				}
-				nodes := instanceCfg.ExpandNodes()
-				nlog.Core().Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes), "panel_url", instanceCfg.Panel.URL)
-				var instanceWG sync.WaitGroup
-				for idx, nodeCfg := range nodes {
-					nodeCfg := nodeCfg
-					instanceWG.Add(1)
-					go func(idx int) {
-						defer instanceWG.Done()
-						if idx > 0 {
-							delay := time.Duration(idx) * 250 * time.Millisecond
-							if delay > 2*time.Second {
-								delay = 2 * time.Second
-							}
-							select {
-							case <-time.After(delay):
-							case <-ctx.Done():
-								return
-							}
-						}
-						svc := service.New(nodeCfg)
-						if err := svc.Run(ctx); err != nil {
-							nlog.Core().Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
-							errCh <- err
-							cancel()
-						}
-					}(idx)
-				}
-				instanceWG.Wait()
-			}()
-		}
-		go func() { wg.Wait(); close(doneCh) }()
+		go func() {
+			defer close(doneCh)
+			if err := runRunners(ctx, runners); err != nil {
+				errCh <- err
+			}
+		}()
 
 		var newRoot *config.RootConfig
 		select {
@@ -250,6 +210,130 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		root = newRoot
 		nlog.Core().Info("reload complete, services restarting with new config")
 	}
+}
+
+const (
+	isolatedRetryInitial = 5 * time.Second
+	isolatedRetryMax     = 60 * time.Second
+	isolatedResetAfter   = 2 * time.Minute
+)
+
+type runnerSpec struct {
+	name       string
+	startDelay time.Duration
+	run        func(context.Context) error
+}
+
+func buildInstanceRunners(instances []*config.Config) []runnerSpec {
+	var runners []runnerSpec
+	for _, instanceCfg := range instances {
+		instanceCfg := instanceCfg
+		if instanceCfg.IsMachineMode() {
+			runners = append(runners, runnerSpec{
+				name: fmt.Sprintf("machine instance=%s machine_id=%d", instanceCfg.InstanceID, instanceCfg.Machine.MachineID),
+				run: func(ctx context.Context) error {
+					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
+					return machine.New(instanceCfg).Run(ctx)
+				},
+			})
+			continue
+		}
+		nodes := instanceCfg.ExpandNodes()
+		nlog.Core().Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes), "panel_url", instanceCfg.Panel.URL)
+		for idx, nodeCfg := range nodes {
+			nodeCfg := nodeCfg
+			delay := time.Duration(idx) * 250 * time.Millisecond
+			if delay > 2*time.Second {
+				delay = 2 * time.Second
+			}
+			runners = append(runners, runnerSpec{
+				name:       fmt.Sprintf("node instance=%s node_id=%d", nodeCfg.InstanceID, nodeCfg.Panel.NodeID),
+				startDelay: delay,
+				run: func(ctx context.Context) error {
+					return service.New(nodeCfg).Run(ctx)
+				},
+			})
+		}
+	}
+	return runners
+}
+
+// runRunners executes all configured instance/node runners.
+//   - With a single runner, any fatal error returns immediately so systemd
+//     observes the exit and restarts the service.
+//   - With multiple runners (multi-instance or static multi-node configs), each
+//     runner is isolated with exponential-backoff retry so one failing node or
+//     instance never cancels or disrupts sibling nodes in the same process.
+func runRunners(ctx context.Context, runners []runnerSpec) error {
+	return runRunnersWithBackoff(ctx, runners, isolatedRetryInitial, isolatedRetryMax, isolatedResetAfter)
+}
+
+func runRunnersWithBackoff(
+	ctx context.Context,
+	runners []runnerSpec,
+	initialBackoff, maxBackoff, resetAfter time.Duration,
+) error {
+	if len(runners) == 0 {
+		return nil
+	}
+	if len(runners) == 1 {
+		r := runners[0]
+		if err := r.run(ctx); err != nil {
+			nlog.Core().Error("runner exited with error", "runner", r.name, "error", err)
+			return err
+		}
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	for _, r := range runners {
+		r := r
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if r.startDelay > 0 {
+				timer := time.NewTimer(r.startDelay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+			}
+
+			backoff := initialBackoff
+			for {
+				started := time.Now()
+				err := r.run(ctx)
+				if err == nil || ctx.Err() != nil {
+					return
+				}
+				if resetAfter > 0 && time.Since(started) >= resetAfter {
+					backoff = initialBackoff
+				}
+				nlog.Core().Error("isolated runner exited with error, scheduling retry without disrupting siblings",
+					"runner", r.name,
+					"retry_in", backoff,
+					"error", err,
+				)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+				if backoff < maxBackoff {
+					backoff *= 2
+					if backoff > maxBackoff {
+						backoff = maxBackoff
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
 }
 
 // resolveHealthPort determines the process-level health check port using the

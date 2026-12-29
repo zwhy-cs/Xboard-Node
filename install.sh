@@ -63,7 +63,14 @@ rollback_install() {
     fi
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
         [ -f "$BACKUP_PATH/xboard-node" ] && install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH" || rm -f "$BINARY_PATH"
-        [ -f "$BACKUP_PATH/xbctl" ] && install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH" || rm -f "$CLI_PATH"
+        if [ -f "$BACKUP_PATH/xbctl" ]; then
+            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
+        else
+            rm -f "$CLI_PATH"
+            if [ -L /usr/bin/xbctl ] && [ "$(readlink /usr/bin/xbctl 2>/dev/null || true)" = "$CLI_PATH" ]; then
+                rm -f /usr/bin/xbctl
+            fi
+        fi
         [ -f "$BACKUP_PATH/config.yml" ] && install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE" || rm -f "$CONFIG_FILE"
         [ -f "$BACKUP_PATH/credentials.env" ] && install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE" || rm -f "$CREDENTIALS_FILE"
         if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
@@ -143,21 +150,18 @@ parse_args() {
         NO_ARGS=1
         return
     fi
+    local short_n_val=""
     while [ $# -gt 0 ]; do
         case "$1" in
             install|status|uninstall|restart|help) ACTION="$1"; shift ;;
             --mode)              require_arg "$1" $#; MODE="$2"; shift 2 ;;
             --panel|-a|--api)    require_arg "$1" $#; PANEL_URL="$2"; shift 2 ;;
             --token|-t)          require_arg "$1" $#; TOKEN="$2"; shift 2 ;;
-            --node-id)           require_arg "$1" $#; NODE_ID="$2"; shift 2 ;;
-            -n)
-                require_arg "$1" $#
-                if [ "$ACTION" = "status" ]; then STATUS_LINES="$2"; else NODE_ID="$2"; fi
-                shift 2
-                ;;
-            --lines)             require_arg "$1" $#; STATUS_LINES="$2"; shift 2 ;;
-            --lines=*)           STATUS_LINES="${1#--lines=}"; shift ;;
-            -n=*)                STATUS_LINES="${1#-n=}"; shift ;;
+            --node-id)           require_arg "$1" $#; NODE_ID="$2"; short_n_val=""; shift 2 ;;
+            -n)                  require_arg "$1" $#; short_n_val="$2"; shift 2 ;;
+            --lines)             require_arg "$1" $#; STATUS_LINES="$2"; short_n_val=""; shift 2 ;;
+            --lines=*)           STATUS_LINES="${1#--lines=}"; short_n_val=""; shift ;;
+            -n=*)                STATUS_LINES="${1#-n=}"; short_n_val=""; shift ;;
             --node-type|-T)      require_arg "$1" $#; NODE_TYPE="$2"; shift 2 ;;
             --machine-id)        require_arg "$1" $#; MACHINE_ID="$2"; shift 2 ;;
             --kernel|-k)
@@ -182,6 +186,14 @@ parse_args() {
             *)                   log_error "Unknown argument: $1"; usage; exit 1 ;;
         esac
     done
+
+    if [ -n "$short_n_val" ]; then
+        if [ "$ACTION" = "status" ]; then
+            STATUS_LINES="$short_n_val"
+        else
+            NODE_ID="$short_n_val"
+        fi
+    fi
 
     if [ -z "$MODE" ]; then
         if [ -n "$MACHINE_ID" ]; then MODE="machine"; else MODE="node"; fi
