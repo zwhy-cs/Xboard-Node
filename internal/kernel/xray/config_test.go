@@ -562,7 +562,7 @@ func TestBuildConfig_Shadowsocks2022_CleanDefaultsAndConditionalSniffing(t *test
 		t.Fatalf("expected no streamSettings for plain shadowsocks without proxy_protocol, got %v", ib["streamSettings"])
 	}
 
-	// Verify upstream xray-core v26.12.22 parses the generated SS2022 + Freedom ForceIPv4 config cleanly.
+	// Verify upstream xray-core v26.12.31 parses the generated SS2022 + Freedom ForceIPv4 config cleanly.
 	rawJSON, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal ss2022 config: %v", err)

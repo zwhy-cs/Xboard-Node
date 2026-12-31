@@ -8,7 +8,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/miekg/dns v1.1.74
 	github.com/shirou/gopsutil/v4 v4.26.2
-	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d
+	github.com/xtls/xray-core v1.260327.1-0.20261231044821-b1ed35bdafa1
 	golang.org/x/term v0.49.0
 	golang.org/x/time v0.14.0
 	google.golang.org/protobuf v1.36.12
